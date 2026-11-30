@@ -52,8 +52,8 @@ def clean_layout(layout):
     return clean
 
 
-def _read_settings(conn):
-    data = {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT * FROM app_settings")}
+def _read_settings(conn, user_id):
+    data = {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT * FROM app_settings WHERE user_id = ?", (user_id,))}
     colors = {k: dict(v) for k, v in DEFAULT_COLORS.items()}
     for tile, pair in (data.get("colors") or {}).items():
         if tile in colors and isinstance(pair, dict):
@@ -65,14 +65,14 @@ def _read_settings(conn):
     }
 
 
-def load_settings():
+def load_settings(user_id):
     with db.transaction() as conn:
-        return _read_settings(conn)
+        return _read_settings(conn, user_id)
 
 
-def update_settings(changes):
+def update_settings(user_id, changes):
     with db.transaction() as conn:
-        settings = _read_settings(conn)
+        settings = _read_settings(conn, user_id)
         if "user_name" in changes and changes["user_name"] is not None:
             settings["user_name"] = str(changes["user_name"])
         if changes.get("colors"):
@@ -85,29 +85,29 @@ def update_settings(changes):
                 raise ValueError("layout must contain exactly the calendar, activity, meal and foods tiles")
             settings["layout"] = layout
         for key, value in settings.items():
-            conn.execute("INSERT OR REPLACE INTO app_settings VALUES (?,?)", (key, json.dumps(value)))
+            conn.execute("INSERT OR REPLACE INTO app_settings VALUES (?,?,?)", (user_id, key, json.dumps(value)))
         return settings
 
 
-def reset_layout():
-    return update_settings({"layout": _default_layout()})
+def reset_layout(user_id):
+    return update_settings(user_id, {"layout": _default_layout()})
 
 
 def _today():
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def _read_capacity(conn):
+def _read_capacity(conn, user_id):
     """
     Today's capacity, folding in any drinks logged in the meal tracker since the last check, so
     logging a drink bumps the hydration count. Spoons and water start fresh each day.
     """
     today = _today()
-    row = conn.execute("SELECT * FROM daily_capacity WHERE date = ?", (today,)).fetchone()
+    row = conn.execute("SELECT * FROM daily_capacity WHERE user_id = ? AND date = ?", (user_id, today)).fetchone()
     state = dict(row) if row else {
-        "date": today, "spoons_count": MAX_SPOONS, "water_count": 0, "synced_drink_count": 0}
+        "user_id": user_id, "date": today, "spoons_count": MAX_SPOONS, "water_count": 0, "synced_drink_count": 0}
     before = state["water_count"]
-    drinks = meal.count_drinks_on(conn, today)
+    drinks = meal.count_drinks_on(conn, user_id, today)
     new_drinks = drinks - state["synced_drink_count"]
     if new_drinks > 0:
         state["water_count"] = min(MAX_WATER, state["water_count"] + new_drinks)
@@ -118,21 +118,22 @@ def _read_capacity(conn):
 
 
 def _write_capacity(conn, state, changed):
-    conn.execute("INSERT OR REPLACE INTO daily_capacity (date, spoons_count, water_count, synced_drink_count) "
-                 "VALUES (:date, :spoons_count, :water_count, :synced_drink_count)", state)
+    conn.execute("INSERT OR REPLACE INTO daily_capacity (user_id, date, spoons_count, water_count, synced_drink_count) "
+                 "VALUES (:user_id, :date, :spoons_count, :water_count, :synced_drink_count)", state)
     if changed:
-        conn.execute("INSERT INTO capacity_changes (timestamp, date, spoons_count, water_count) VALUES (?,?,?,?)",
-                     (datetime.now().isoformat(), state["date"], state["spoons_count"], state["water_count"]))
+        conn.execute("INSERT INTO capacity_changes (user_id, timestamp, date, spoons_count, water_count) "
+                     "VALUES (?,?,?,?,?)",
+                     (state["user_id"], datetime.now().isoformat(), state["date"], state["spoons_count"], state["water_count"]))
 
 
-def load_capacity():
+def load_capacity(user_id):
     with db.transaction() as conn:
-        return _read_capacity(conn)
+        return _read_capacity(conn, user_id)
 
 
-def update_capacity(spoons=None, water=None):
+def update_capacity(user_id, spoons=None, water=None):
     with db.transaction() as conn:
-        state = _read_capacity(conn)
+        state = _read_capacity(conn, user_id)
         before = (state["spoons_count"], state["water_count"])
         if spoons is not None:
             state["spoons_count"] = max(0, min(MAX_SPOONS, int(spoons)))

@@ -17,17 +17,18 @@ def _to_entry(row):
     }
 
 
-def meals_on(conn, date):
-    return [_to_entry(r) for r in conn.execute("SELECT * FROM meals WHERE date = ? ORDER BY id", (date,))]
+def meals_on(conn, user_id, date):
+    return [_to_entry(r) for r in conn.execute("SELECT * FROM meals WHERE user_id = ? AND date = ? ORDER BY id", (user_id, date))]
 
 
-def today_meals():
+def today_meals(user_id):
     with db.transaction() as conn:
-        return meals_on(conn, datetime.now().strftime("%Y-%m-%d"))
+        return meals_on(conn, user_id, datetime.now().strftime("%Y-%m-%d"))
 
 
-def count_drinks_on(conn, date):
-    return conn.execute("SELECT COUNT(*) FROM meals WHERE date = ? AND type = 'Drink'", (date,)).fetchone()[0]
+def count_drinks_on(conn, user_id, date):
+    return conn.execute("SELECT COUNT(*) FROM meals WHERE user_id = ? AND date = ? AND type = 'Drink'",
+                        (user_id, date)).fetchone()[0]
 
 
 def guess_meal_type(name):
@@ -36,9 +37,10 @@ def guess_meal_type(name):
     return "Drink" if any(w in lower for w in DRINK_WORDS) else "Meal"
 
 
-def log_meal_entry(meal_name, meal_type="Meal", calories=0, effort="None"):
+def log_meal_entry(user_id, meal_name, meal_type="Meal", calories=0, effort="None"):
     now = datetime.now()
     row = {
+        "user_id": user_id,
         "timestamp": now.isoformat(),
         "date": now.strftime("%Y-%m-%d"),
         "time": now.strftime("%I:%M %p"),
@@ -49,6 +51,6 @@ def log_meal_entry(meal_name, meal_type="Meal", calories=0, effort="None"):
     }
     with db.transaction() as conn:
         conn.execute(
-            "INSERT INTO meals (timestamp, date, time, name, type, calories, effort) "
-            "VALUES (:timestamp, :date, :time, :name, :type, :calories, :effort)", row)
+            "INSERT INTO meals (user_id, timestamp, date, time, name, type, calories, effort) "
+            "VALUES (:user_id, :timestamp, :date, :time, :name, :type, :calories, :effort)", row)
     return _to_entry(row)

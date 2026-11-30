@@ -17,11 +17,34 @@ def data_dir(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def client(data_dir):
-    from fastapi.testclient import TestClient
+def anonymous(data_dir, monkeypatch):
+    """Makes logged-out clients."""
+    import accounts
     import api
+    from fastapi.testclient import TestClient
 
-    return TestClient(api.app)
+    monkeypatch.setattr(accounts, "SCRYPT_N", 2**4)  # fast
+    accounts._failures.clear()
+    return lambda: TestClient(api.app)
+
+
+@pytest.fixture
+def sign_up(anonymous):
+    """Makes clients logged in to a new account."""
+
+    def make(username="sam", password="correct horse", **extra):
+        client = anonymous()
+        r = client.post("/api/auth/signup", json={"username": username, "password": password, **extra})
+        assert r.status_code == 201, r.text
+        client.headers["X-Account"] = str(r.json()["user"]["id"])
+        return client
+
+    return make
+
+
+@pytest.fixture
+def client(sign_up):
+    return sign_up()
 
 
 @pytest.fixture

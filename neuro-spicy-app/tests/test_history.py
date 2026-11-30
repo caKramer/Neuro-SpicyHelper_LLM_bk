@@ -51,7 +51,7 @@ def test_capacity_keeps_each_day_and_each_change(client, rows, monkeypatch):
 def test_concurrent_drink_syncs_count_once(client):
     client.post("/api/meals/water")
     with ThreadPoolExecutor(8) as pool:
-        counts = list(pool.map(lambda _: dash.load_capacity()["water_count"], range(16)))
+        counts = list(pool.map(lambda _: dash.load_capacity(1)["water_count"], range(16)))
     assert set(counts) == {1}
 
 
@@ -59,7 +59,7 @@ def test_concurrent_logs_are_all_saved(client):
     import meal_tracker as meal
 
     with ThreadPoolExecutor(8) as pool:
-        list(pool.map(lambda i: meal.log_meal_entry(f"m{i}"), range(40)))
+        list(pool.map(lambda i: meal.log_meal_entry(1, f"m{i}"), range(40)))
     assert len(client.get("/api/meals/today").json()) == 40
 
 

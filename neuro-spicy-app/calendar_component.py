@@ -23,17 +23,19 @@ def _to_event(row):
     }
 
 
-def _insert_event(conn, event):
+def _insert_event(conn, user_id, event):
     """Adds an event unless its id was ever used, so deleted synced events aren't re-created."""
     conn.execute(
-        "INSERT OR IGNORE INTO calendar_events (id, title, start, end, date, all_day, background_color, border_color) "
-        "VALUES (:id, :title, :start, :end, :date, :allDay, :backgroundColor, :borderColor)", event)
+        "INSERT OR IGNORE INTO calendar_events (user_id, id, title, start, end, date, all_day, background_color, "
+        "border_color) VALUES (:user_id, :id, :title, :start, :end, :date, :allDay, :backgroundColor, :borderColor)",
+        {**event, "user_id": user_id})
 
 
-def load_events():
+def load_events(user_id):
     """Loads calendar events, normalizing start times that lack their date."""
     with db.transaction() as conn:
-        rows = conn.execute("SELECT * FROM calendar_events WHERE deleted_at IS NULL ORDER BY position").fetchall()
+        rows = conn.execute("SELECT * FROM calendar_events WHERE user_id = ? AND deleted_at IS NULL ORDER BY position",
+                            (user_id,)).fetchall()
     events = []
     for event in map(_to_event, rows):
         # Guard against malformed start times missing the YYYY-MM-DD date prefix
@@ -142,7 +144,7 @@ def _activity_event(a, today_str):
     }
 
 
-def sync_daily_logs_to_calendar():
+def sync_daily_logs_to_calendar(user_id):
     """
     Places today's logged Medications, Meals, and Activities on the calendar
     at the exact date/time they were logged.
@@ -150,9 +152,9 @@ def sync_daily_logs_to_calendar():
     today_str = datetime.now().strftime("%Y-%m-%d")
     with db.transaction() as conn:
         sources = (
-            (map(dict, med.doses_on(conn, today_str)), _med_event),
-            (meal.meals_on(conn, today_str), _meal_event),
-            (act.activities_on(conn, today_str), _activity_event),
+            (map(dict, med.doses_on(conn, user_id, today_str)), _med_event),
+            (meal.meals_on(conn, user_id, today_str), _meal_event),
+            (act.activities_on(conn, user_id, today_str), _activity_event),
         )
         for items, build in sources:
             for item in items:
@@ -161,13 +163,14 @@ def sync_daily_logs_to_calendar():
                 except (ValueError, TypeError):
                     continue
                 if event:
-                    _insert_event(conn, event)
+                    _insert_event(conn, user_id, event)
 
 
-def clear_stale_synced_events():
+def clear_stale_synced_events(user_id):
     """Removes all synced events, keeping ones the user created by hand and records of deleted ones."""
     with db.transaction() as conn:
-        conn.execute(f"DELETE FROM calendar_events WHERE deleted_at IS NULL AND ({_IS_SYNCED})")
+        conn.execute(f"DELETE FROM calendar_events WHERE user_id = ? AND deleted_at IS NULL AND ({_IS_SYNCED})",
+                     (user_id,))
 
 
 def purge_duplicate_events():
@@ -175,7 +178,7 @@ def purge_duplicate_events():
     return 0
 
 
-def add_event(title, start, end, all_day):
+def add_event(user_id, title, start, end, all_day):
     date_part = str(start)[:10]
     event = {
         "id": str(uuid.uuid4()),
@@ -188,27 +191,28 @@ def add_event(title, start, end, all_day):
         "borderColor": "#4338CA",
     }
     with db.transaction() as conn:
-        _insert_event(conn, event)
+        _insert_event(conn, user_id, event)
     return event
 
 
-def update_event(event_id, changes):
+def update_event(user_id, event_id, changes):
     with db.transaction() as conn:
-        row = conn.execute("SELECT * FROM calendar_events WHERE id = ? AND deleted_at IS NULL", (event_id,)).fetchone()
+        row = conn.execute("SELECT * FROM calendar_events WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+                           (user_id, event_id)).fetchone()
         if row is None:
             return None
         event = {**_to_event(row), **changes}
         if "start" in changes:
             event["date"] = str(changes["start"])[:10]
         conn.execute("UPDATE calendar_events SET title = :title, start = :start, end = :end, date = :date, "
-                     "all_day = :allDay WHERE id = :id", event)
+                     "all_day = :allDay WHERE user_id = :user_id AND id = :id", {**event, "user_id": user_id})
         return event
 
 
-def delete_event(event_id):
+def delete_event(user_id, event_id):
     with db.transaction() as conn:
-        return conn.execute("UPDATE calendar_events SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
-                            (datetime.now().isoformat(), event_id)).rowcount > 0
+        return conn.execute("UPDATE calendar_events SET deleted_at = ? WHERE user_id = ? AND id = ? "
+                            "AND deleted_at IS NULL", (datetime.now().isoformat(), user_id, event_id)).rowcount > 0
 
 
 def _to_local(iso_str):

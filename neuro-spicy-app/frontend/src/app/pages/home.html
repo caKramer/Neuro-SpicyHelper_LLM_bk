@@ -1,0 +1,36 @@
+<header class="topbar">
+  <div class="brand">
+    <span class="logo" aria-hidden="true">🧠</span>
+    <span>Neuro-Spicy Support Assistant</span>
+  </div>
+  <nav class="tabs" aria-label="Main">
+    <button type="button" [class.active]="tab() === 'dashboard'" [attr.aria-current]="tab() === 'dashboard' ? 'page' : null"
+            (click)="tab.set('dashboard')">Dashboard</button>
+    <button type="button" [class.active]="tab() === 'settings'" [attr.aria-current]="tab() === 'settings' ? 'page' : null"
+            (click)="tab.set('settings')">Settings</button>
+  </nav>
+  <div class="account">
+    <span class="who">{{ session.user()?.username }}</span>
+    <button type="button" class="btn secondary" (click)="logOut()">Log out</button>
+  </div>
+</header>
+
+<main>
+  <div class="title-row">
+    <h1>{{ title() }}</h1>
+    <div class="actions">
+      <button type="button" class="btn sun" (click)="wakeSleep('awake')">☀ I'm awake!</button>
+      <button type="button" class="btn moon" (click)="wakeSleep('sleep')">🌙 Sleep time!</button>
+    </div>
+  </div>
+
+  @if (store.settings()) {
+    @if (tab() === 'dashboard') {
+      <app-dashboard />
+    } @else {
+      <app-settings />
+    }
+  } @else {
+    <p class="empty">Loading your dashboard…</p>
+  }
+</main>

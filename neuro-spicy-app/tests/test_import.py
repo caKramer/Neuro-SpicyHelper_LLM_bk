@@ -13,7 +13,7 @@ def write(d, name, data):
     (d / name).write_text(json.dumps(data))
 
 
-def test_imports_legacy_files_once_and_leaves_them_alone(data_dir, client):
+def test_imports_legacy_files_once_and_leaves_them_alone(data_dir, sign_up):
     files = {
         "activity_log.json": [{"timestamp": f"{TODAY}T20:04:52.1", "date_str": TODAY, "time_str": "08:04 PM",
                                "time": "08:04 PM", "name": "walk", "duration": 15, "intensity": "Moderate", "sensory": "Calm & Quiet"}],
@@ -36,6 +36,7 @@ def test_imports_legacy_files_once_and_leaves_them_alone(data_dir, client):
         write(data_dir, name, data)
     before = {n: (data_dir / n).read_bytes() for n in files}
 
+    client = sign_up()
     assert client.get("/api/settings").json()["user_name"] == "Sam"
     cap = client.get("/api/capacity").json()
     assert (cap["spoons_count"], cap["water_count"]) == (6, 7)

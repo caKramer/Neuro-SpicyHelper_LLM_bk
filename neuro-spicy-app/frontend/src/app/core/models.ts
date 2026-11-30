@@ -1,3 +1,8 @@
+export interface User {
+  id: number;
+  username: string;
+}
+
 export type TileId = 'calendar' | 'activity' | 'meal' | 'foods';
 
 export interface ColorPair {

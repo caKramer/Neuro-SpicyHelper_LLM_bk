@@ -16,18 +16,19 @@ def _to_entry(row):
     }
 
 
-def activities_on(conn, date):
-    return [_to_entry(r) for r in conn.execute("SELECT * FROM activities WHERE date = ? ORDER BY id", (date,))]
+def activities_on(conn, user_id, date):
+    return [_to_entry(r) for r in conn.execute("SELECT * FROM activities WHERE user_id = ? AND date = ? ORDER BY id", (user_id, date))]
 
 
-def today_activities():
+def today_activities(user_id):
     with db.transaction() as conn:
-        return activities_on(conn, datetime.now().strftime("%Y-%m-%d"))
+        return activities_on(conn, user_id, datetime.now().strftime("%Y-%m-%d"))
 
 
-def log_activity(name, duration=0, intensity="N/A", sensory="N/A"):
+def log_activity(user_id, name, duration=0, intensity="N/A", sensory="N/A"):
     now = datetime.now()
     row = {
+        "user_id": user_id,
         "timestamp": now.isoformat(),
         "date": now.strftime("%Y-%m-%d"),
         "time": now.strftime("%I:%M %p"),
@@ -38,11 +39,11 @@ def log_activity(name, duration=0, intensity="N/A", sensory="N/A"):
     }
     with db.transaction() as conn:
         conn.execute(
-            "INSERT INTO activities (timestamp, date, time, name, duration, intensity, sensory) "
-            "VALUES (:timestamp, :date, :time, :name, :duration, :intensity, :sensory)", row)
+            "INSERT INTO activities (user_id, timestamp, date, time, name, duration, intensity, sensory) "
+            "VALUES (:user_id, :timestamp, :date, :time, :name, :duration, :intensity, :sensory)", row)
     return _to_entry(row)
 
 
-def log_wake_sleep_event(name):
+def log_wake_sleep_event(user_id, name):
     """Record an 'I'm awake!' or 'Sleep time!' event with the current timestamp."""
-    return log_activity(name)
+    return log_activity(user_id, name)

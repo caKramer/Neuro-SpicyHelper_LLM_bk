@@ -49,58 +49,61 @@ def clean_food(record):
     return food
 
 
-def insert_food(conn, food):
+def insert_food(conn, user_id, food):
     conn.execute(
-        "INSERT INTO safe_foods (id, name, category, texture, taste, temp, effort, notes) "
-        "VALUES (:id, :name, :category, :texture, :taste, :temp, :effort, :notes)", food)
+        "INSERT INTO safe_foods (user_id, id, name, category, texture, taste, temp, effort, notes) "
+        "VALUES (:user_id, :id, :name, :category, :texture, :taste, :temp, :effort, :notes)", {**food, "user_id": user_id})
 
 
-def load_safe_foods():
+def load_safe_foods(user_id):
     with db.transaction() as conn:
-        rows = conn.execute("SELECT * FROM safe_foods WHERE deleted_at IS NULL ORDER BY position")
+        rows = conn.execute("SELECT * FROM safe_foods WHERE user_id = ? AND deleted_at IS NULL ORDER BY position",
+                            (user_id,))
         return [{k: r[k] for k in ("id", *FOOD_FIELDS)} for r in rows]
 
 
-def add_safe_food(record):
+def add_safe_food(user_id, record):
     food = clean_food({**record, "id": None})
     with db.transaction() as conn:
-        insert_food(conn, food)
+        insert_food(conn, user_id, food)
     return food
 
 
-def update_safe_food(food_id, record):
+def update_safe_food(user_id, food_id, record):
     food = clean_food({**record, "id": food_id})
     with db.transaction() as conn:
         updated = conn.execute(
             "UPDATE safe_foods SET name = :name, category = :category, texture = :texture, taste = :taste, "
-            "temp = :temp, effort = :effort, notes = :notes WHERE id = :id AND deleted_at IS NULL", food).rowcount
+            "temp = :temp, effort = :effort, notes = :notes WHERE user_id = :user_id AND id = :id AND deleted_at IS NULL",
+            {**food, "user_id": user_id}).rowcount
     return food if updated else None
 
 
-def delete_safe_food(food_id):
+def delete_safe_food(user_id, food_id):
     with db.transaction() as conn:
-        return conn.execute("UPDATE safe_foods SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
-                            (datetime.now().isoformat(), food_id)).rowcount > 0
+        return conn.execute("UPDATE safe_foods SET deleted_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+                            (datetime.now().isoformat(), user_id, food_id)).rowcount > 0
 
 
-def _active_shopping_rows(conn):
-    return conn.execute("SELECT * FROM shopping_items WHERE removed_at IS NULL ORDER BY position, id").fetchall()
+def _active_shopping_rows(conn, user_id):
+    return conn.execute("SELECT * FROM shopping_items WHERE user_id = ? AND removed_at IS NULL ORDER BY position, id",
+                        (user_id,)).fetchall()
 
 
-def load_shopping_list():
+def load_shopping_list(user_id):
     with db.transaction() as conn:
         return [{"item": r["item"], "category": r["category"], "bought": bool(r["bought"])}
-                for r in _active_shopping_rows(conn)]
+                for r in _active_shopping_rows(conn, user_id)]
 
 
-def save_shopping_list(items):
+def save_shopping_list(user_id, items):
     """
     Makes `items` the current list. Items already on it keep their row, so when each was added,
     bought and removed stays on record.
     """
     now = datetime.now().isoformat()
     with db.transaction() as conn:
-        current = _active_shopping_rows(conn)
+        current = _active_shopping_rows(conn, user_id)
         matched = {}
         # Among duplicates, prefer the row whose bought state is unchanged
         for same_state in (True, False):
@@ -116,9 +119,9 @@ def save_shopping_list(items):
             row = matched.get(position)
             if row is None:
                 conn.execute(
-                    "INSERT INTO shopping_items (position, item, category, bought, added_at, bought_at) "
-                    "VALUES (?,?,?,?,?,?)",
-                    (position, item["item"], item["category"], item["bought"], now, now if item["bought"] else None))
+                    "INSERT INTO shopping_items (user_id, position, item, category, bought, added_at, bought_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (user_id, position, item["item"], item["category"], item["bought"], now, now if item["bought"] else None))
                 continue
             bought_at = row["bought_at"] if bool(row["bought"]) == item["bought"] else (now if item["bought"] else None)
             conn.execute("UPDATE shopping_items SET position = ?, bought = ?, bought_at = ? WHERE id = ?",

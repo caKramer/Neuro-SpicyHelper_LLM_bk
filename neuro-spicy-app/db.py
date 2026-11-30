@@ -11,30 +11,53 @@ DATA_DIR = os.environ.get("NEURO_SPICY_DATA_DIR") or _APP_DIR
 IMPORT_DIR = os.environ.get("NEURO_SPICY_IMPORT_DIR") or DATA_DIR
 DB_FILENAME = "neuro_spicy.db"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # Timestamps are local ISO strings; `date` is the local YYYY-MM-DD they fall on. Both are NULL
 # for legacy records that never had one. Removed rows are kept and marked rather than deleted.
+# A user with no username is the placeholder owner of data from before accounts existed; the
+# first person to sign up takes it over.
 SCHEMA = """
-CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE COLLATE NOCASE,
+    password_hash TEXT,
+    created_at TEXT
+);
+CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE app_settings (
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (user_id, key)
+);
 
 CREATE TABLE daily_capacity (
-    date TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    date TEXT NOT NULL,
     spoons_count INTEGER NOT NULL,
     water_count INTEGER NOT NULL,
-    synced_drink_count INTEGER NOT NULL
+    synced_drink_count INTEGER NOT NULL,
+    PRIMARY KEY (user_id, date)
 );
 CREATE TABLE capacity_changes (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     timestamp TEXT NOT NULL,
     date TEXT NOT NULL,
     spoons_count INTEGER NOT NULL,
     water_count INTEGER NOT NULL
 );
-CREATE INDEX capacity_changes_date ON capacity_changes (date);
+CREATE INDEX capacity_changes_date ON capacity_changes (user_id, date);
 
 CREATE TABLE activities (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     timestamp TEXT,
     date TEXT,
     time TEXT,
@@ -43,10 +66,11 @@ CREATE TABLE activities (
     intensity TEXT NOT NULL,
     sensory TEXT NOT NULL
 );
-CREATE INDEX activities_date ON activities (date);
+CREATE INDEX activities_date ON activities (user_id, date);
 
 CREATE TABLE meals (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     timestamp TEXT,
     date TEXT,
     time TEXT,
@@ -55,10 +79,11 @@ CREATE TABLE meals (
     calories INTEGER NOT NULL,
     effort TEXT NOT NULL
 );
-CREATE INDEX meals_date ON meals (date);
+CREATE INDEX meals_date ON meals (user_id, date);
 
 CREATE TABLE medications (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     name TEXT NOT NULL,
     dosage TEXT NOT NULL,
     time TEXT NOT NULL,
@@ -67,6 +92,7 @@ CREATE TABLE medications (
 -- name and dosage are copied so history stays accurate if a medication changes
 CREATE TABLE medication_doses (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     medication_id INTEGER NOT NULL REFERENCES medications (id),
     name TEXT NOT NULL,
     dosage TEXT NOT NULL,
@@ -76,11 +102,12 @@ CREATE TABLE medication_doses (
     undone_at TEXT
 );
 CREATE INDEX medication_doses_medication ON medication_doses (medication_id);
-CREATE INDEX medication_doses_date ON medication_doses (date);
+CREATE INDEX medication_doses_date ON medication_doses (user_id, date);
 
 CREATE TABLE safe_foods (
     position INTEGER PRIMARY KEY,
-    id TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    id TEXT NOT NULL,
     name TEXT NOT NULL,
     category TEXT NOT NULL,
     texture TEXT NOT NULL,
@@ -88,11 +115,13 @@ CREATE TABLE safe_foods (
     temp TEXT NOT NULL,
     effort TEXT NOT NULL,
     notes TEXT NOT NULL,
-    deleted_at TEXT
+    deleted_at TEXT,
+    UNIQUE (user_id, id)
 );
 
 CREATE TABLE shopping_items (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     position INTEGER NOT NULL,
     item TEXT NOT NULL,
     category TEXT NOT NULL,
@@ -104,7 +133,8 @@ CREATE TABLE shopping_items (
 
 CREATE TABLE calendar_events (
     position INTEGER PRIMARY KEY,
-    id TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users (id),
+    id TEXT NOT NULL,
     title TEXT NOT NULL,
     start TEXT NOT NULL,
     end TEXT,
@@ -112,11 +142,13 @@ CREATE TABLE calendar_events (
     all_day INTEGER NOT NULL,
     background_color TEXT,
     border_color TEXT,
-    deleted_at TEXT
+    deleted_at TEXT,
+    UNIQUE (user_id, id)
 );
 
 CREATE TABLE assistant_interactions (
     id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users (id),
     timestamp TEXT NOT NULL,
     date TEXT NOT NULL,
     mode TEXT NOT NULL,
@@ -130,8 +162,13 @@ CREATE TABLE assistant_interactions (
     suggestions TEXT NOT NULL,
     error TEXT
 );
-CREATE INDEX assistant_interactions_date ON assistant_interactions (date);
+CREATE INDEX assistant_interactions_date ON assistant_interactions (user_id, date);
 """
+
+
+# Version 1 had these tables without user_id. Parents come before the tables that reference them.
+_V1_TABLES = ("app_settings", "daily_capacity", "capacity_changes", "activities", "meals", "medications",
+              "medication_doses", "safe_foods", "shopping_items", "calendar_events", "assistant_interactions")
 
 
 class ImportFailed(Exception):
@@ -147,6 +184,28 @@ def _open(path):
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _create_schema(conn):
+    """Creates the tables and returns the id of the unclaimed user."""
+    for statement in SCHEMA.split(";\n"):
+        if statement.strip():
+            conn.execute(statement)
+    return conn.execute("INSERT INTO users (username) VALUES (NULL)").lastrowid
+
+
+def _migrate_v1(conn):
+    """Moves version 1's data, from before there were accounts, to the unclaimed user."""
+    for name in [r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")]:
+        conn.execute(f"DROP INDEX {name}")
+    for table in _V1_TABLES:
+        conn.execute(f"ALTER TABLE {table} RENAME TO v1_{table}")
+    user_id = _create_schema(conn)
+    for table in _V1_TABLES:
+        columns = ", ".join(r["name"] for r in conn.execute(f"PRAGMA table_info(v1_{table})"))
+        conn.execute(f"INSERT INTO {table} (user_id, {columns}) SELECT ?, {columns} FROM v1_{table}", (user_id,))
+    for table in reversed(_V1_TABLES):
+        conn.execute(f"DROP TABLE v1_{table}")
 
 
 def _ensure_ready(path):
@@ -166,11 +225,10 @@ def _ensure_ready(path):
                 if version == 0:
                     import legacy_import
 
-                    for statement in SCHEMA.split(";\n"):
-                        if statement.strip():
-                            conn.execute(statement)
-                    legacy_import.run(conn, IMPORT_DIR)
-                    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                    legacy_import.run(conn, _create_schema(conn), IMPORT_DIR)
+                elif version == 1:
+                    _migrate_v1(conn)
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")

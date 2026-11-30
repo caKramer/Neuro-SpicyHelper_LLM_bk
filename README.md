@@ -59,6 +59,21 @@ cd frontend && npx ng test --watch=false  # frontend
 Set `NEURO_SPICY_DATA_DIR` to keep the database somewhere other than `neuro-spicy-app/`, and
 `OLLAMA_URL` / `OLLAMA_MODEL` to point the assistant at a different Ollama server or model.
 
+## Accounts
+
+Everyone signs up with a username and password, and only sees their own data. The first account to sign up takes over
+whatever was saved before accounts existed; later accounts start empty. Anyone who can open the app can sign up, and it
+has no HTTPS of its own, so put it behind an HTTPS proxy before making it reachable from other machines.
+
+There is no email reset. Whoever runs the app can set a new password, which also logs that account out everywhere:
+
+```bash
+docker compose exec app python accounts.py reset-password USERNAME
+python accounts.py reset-password USERNAME     # without Docker, in neuro-spicy-app/
+```
+
+Data is separated between accounts but not encrypted, so whoever runs the app can read the database file.
+
 ## Data
 
 Everything is in `neuro_spicy.db`: in the `data` volume under Docker, otherwise in `neuro-spicy-app/`. These are two

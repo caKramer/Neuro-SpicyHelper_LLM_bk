@@ -6,13 +6,14 @@ import logging
 import os
 import sqlite3
 from contextlib import asynccontextmanager
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import accounts
 import activity_tracker as act
 import assistant
 import calendar_component as cal
@@ -42,6 +43,14 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def never_cache_personal_data(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 def _not_found(what):
     raise HTTPException(status_code=404, detail=f"{what} not found")
 
@@ -51,6 +60,71 @@ def health():
     with db.transaction() as conn:
         conn.execute("SELECT 1")
     return {"status": "ok"}
+
+
+# ---------------------------------------------------------------- accounts
+SESSION_COOKIE = "neuro_spicy_session"
+
+
+class Login(BaseModel):
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=1000)
+
+
+class SignUp(Login):
+    display_name: str = Field("", max_length=60)
+
+
+def require_user(request: Request) -> int:
+    """
+    The logged-in user's id. Requests must also name the account they're for, so a browser tab left
+    open on one account can't write to another, and other sites can't send requests (a custom header
+    is refused cross-site).
+    """
+    user = accounts.session_user(request.cookies.get(SESSION_COOKIE))
+    if user is None or request.headers.get("x-account") != str(user["id"]):
+        raise HTTPException(status_code=401, detail="Please log in to continue.")
+    return user["id"]
+
+
+UserId = Annotated[int, Depends(require_user)]
+
+
+def _account(action, *args):
+    try:
+        return action(*args)
+    except accounts.AccountError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+
+
+def _log_in_response(request, response, user):
+    accounts.end_session(request.cookies.get(SESSION_COOKIE))
+    response.set_cookie(SESSION_COOKIE, accounts.start_session(user["id"]), max_age=accounts.SESSION_SECONDS,
+                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return {"user": user}
+
+
+@app.get("/api/auth/me")
+def me(request: Request):
+    return {"user": accounts.session_user(request.cookies.get(SESSION_COOKIE)),
+            "first_account": accounts.has_unclaimed_data()}
+
+
+@app.post("/api/auth/signup", status_code=201)
+def sign_up(body: SignUp, request: Request, response: Response):
+    user = _account(accounts.sign_up, body.username, body.password, body.display_name)
+    return _log_in_response(request, response, user)
+
+
+@app.post("/api/auth/login")
+def log_in(body: Login, request: Request, response: Response):
+    return _log_in_response(request, response, _account(accounts.log_in, body.username, body.password))
+
+
+@app.post("/api/auth/logout", status_code=204)
+def log_out(request: Request, response: Response):
+    accounts.end_session(request.cookies.get(SESSION_COOKIE))
+    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict")
 
 
 # ---------------------------------------------------------------- settings
@@ -66,24 +140,24 @@ class SettingsUpdate(BaseModel):
 
 
 @app.get("/api/settings")
-def get_settings():
-    return dash.load_settings()
+def get_settings(user_id: UserId):
+    return dash.load_settings(user_id)
 
 
 @app.put("/api/settings")
-def put_settings(body: SettingsUpdate):
+def put_settings(user_id: UserId, body: SettingsUpdate):
     changes = body.model_dump(exclude_none=True)
     if "colors" in changes:
         changes["colors"] = {k: {kk: vv for kk, vv in v.items() if vv} for k, v in changes["colors"].items()}
     try:
-        return dash.update_settings(changes)
+        return dash.update_settings(user_id, changes)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
 
 @app.post("/api/settings/reset-layout")
-def reset_layout():
-    return dash.reset_layout()
+def reset_layout(user_id: UserId):
+    return dash.reset_layout(user_id)
 
 
 # ---------------------------------------------------------------- capacity
@@ -98,13 +172,13 @@ def _capacity_response(state):
 
 
 @app.get("/api/capacity")
-def get_capacity():
-    return _capacity_response(dash.load_capacity())
+def get_capacity(user_id: UserId):
+    return _capacity_response(dash.load_capacity(user_id))
 
 
 @app.put("/api/capacity")
-def put_capacity(body: CapacityUpdate):
-    return _capacity_response(dash.update_capacity(body.spoons_count, body.water_count))
+def put_capacity(user_id: UserId, body: CapacityUpdate):
+    return _capacity_response(dash.update_capacity(user_id, body.spoons_count, body.water_count))
 
 
 # ---------------------------------------------------------------- wake / sleep
@@ -113,8 +187,8 @@ class WakeSleep(BaseModel):
 
 
 @app.post("/api/wake-sleep")
-def wake_sleep(body: WakeSleep):
-    return act.log_wake_sleep_event("Woke Up" if body.event == "awake" else "Went to Sleep")
+def wake_sleep(user_id: UserId, body: WakeSleep):
+    return act.log_wake_sleep_event(user_id, "Woke Up" if body.event == "awake" else "Went to Sleep")
 
 
 # ---------------------------------------------------------------- activities
@@ -126,13 +200,13 @@ class ActivityIn(BaseModel):
 
 
 @app.get("/api/activities/today")
-def get_activities():
-    return act.today_activities()
+def get_activities(user_id: UserId):
+    return act.today_activities(user_id)
 
 
 @app.post("/api/activities", status_code=201)
-def post_activity(body: ActivityIn):
-    return act.log_activity(body.name.strip(), body.duration, body.intensity, body.sensory)
+def post_activity(user_id: UserId, body: ActivityIn):
+    return act.log_activity(user_id, body.name.strip(), body.duration, body.intensity, body.sensory)
 
 
 # ---------------------------------------------------------------- meals
@@ -148,24 +222,24 @@ class SuggestionLog(BaseModel):
 
 
 @app.get("/api/meals/today")
-def get_meals():
-    return meal.today_meals()
+def get_meals(user_id: UserId):
+    return meal.today_meals(user_id)
 
 
 @app.post("/api/meals", status_code=201)
-def post_meal(body: MealIn):
-    return meal.log_meal_entry(body.name.strip(), body.type, body.calories, body.effort)
+def post_meal(user_id: UserId, body: MealIn):
+    return meal.log_meal_entry(user_id, body.name.strip(), body.type, body.calories, body.effort)
 
 
 @app.post("/api/meals/water", status_code=201)
-def post_water():
-    return meal.log_meal_entry("Glass of Water", meal_type="Drink")
+def post_water(user_id: UserId):
+    return meal.log_meal_entry(user_id, "Glass of Water", meal_type="Drink")
 
 
 @app.post("/api/meals/suggestion", status_code=201)
-def post_suggestion(body: SuggestionLog):
+def post_suggestion(user_id: UserId, body: SuggestionLog):
     name = body.name.strip()
-    return meal.log_meal_entry(name, meal.guess_meal_type(name))
+    return meal.log_meal_entry(user_id, name, meal.guess_meal_type(name))
 
 
 # ---------------------------------------------------------------- medications
@@ -175,40 +249,40 @@ class MedicationIn(BaseModel):
     time: str = ""
 
 
-def _meds_response():
-    return [{**m, "index": i, "taken_today": med.is_taken_today(m)} for i, m in enumerate(med.load_medications())]
+def _meds_response(user_id):
+    return [{**m, "index": i, "taken_today": med.is_taken_today(m)} for i, m in enumerate(med.load_medications(user_id))]
 
 
 @app.get("/api/medications")
-def get_medications():
-    return _meds_response()
+def get_medications(user_id: UserId):
+    return _meds_response(user_id)
 
 
 @app.post("/api/medications", status_code=201)
-def post_medication(body: MedicationIn):
-    med.add_medication(body.name.strip(), body.dosage.strip(), body.time.strip())
-    return _meds_response()
+def post_medication(user_id: UserId, body: MedicationIn):
+    med.add_medication(user_id, body.name.strip(), body.dosage.strip(), body.time.strip())
+    return _meds_response(user_id)
 
 
 @app.post("/api/medications/{index}/taken")
-def take_medication(index: int):
-    if not med.log_medication_taken(index):
+def take_medication(user_id: UserId, index: int):
+    if not med.log_medication_taken(user_id, index):
         _not_found("Medication")
-    return _meds_response()
+    return _meds_response(user_id)
 
 
 @app.post("/api/medications/{index}/reset")
-def reset_medication(index: int):
-    if not med.reset_medication(index):
+def reset_medication(user_id: UserId, index: int):
+    if not med.reset_medication(user_id, index):
         _not_found("Medication")
-    return _meds_response()
+    return _meds_response(user_id)
 
 
 @app.delete("/api/medications/{index}")
-def delete_medication(index: int):
-    if not med.delete_medication(index):
+def delete_medication(user_id: UserId, index: int):
+    if not med.delete_medication(user_id, index):
         _not_found("Medication")
-    return _meds_response()
+    return _meds_response(user_id)
 
 
 # ---------------------------------------------------------------- shopping list
@@ -219,14 +293,14 @@ class ShoppingItem(BaseModel):
 
 
 @app.get("/api/shopping")
-def get_shopping():
-    return sfl.load_shopping_list()
+def get_shopping(user_id: UserId):
+    return sfl.load_shopping_list(user_id)
 
 
 @app.put("/api/shopping")
-def put_shopping(items: list[ShoppingItem]):
+def put_shopping(user_id: UserId, items: list[ShoppingItem]):
     data = [i.model_dump() for i in items]
-    sfl.save_shopping_list(data)
+    sfl.save_shopping_list(user_id, data)
     return data
 
 
@@ -242,26 +316,26 @@ class FoodIn(BaseModel):
 
 
 @app.get("/api/safe-foods")
-def get_safe_foods():
-    return sfl.load_safe_foods()
+def get_safe_foods(user_id: UserId):
+    return sfl.load_safe_foods(user_id)
 
 
 @app.post("/api/safe-foods", status_code=201)
-def post_safe_food(body: FoodIn):
-    return sfl.add_safe_food(body.model_dump())
+def post_safe_food(user_id: UserId, body: FoodIn):
+    return sfl.add_safe_food(user_id, body.model_dump())
 
 
 @app.put("/api/safe-foods/{food_id}")
-def put_safe_food(food_id: str, body: FoodIn):
-    food = sfl.update_safe_food(food_id, body.model_dump())
+def put_safe_food(user_id: UserId, food_id: str, body: FoodIn):
+    food = sfl.update_safe_food(user_id, food_id, body.model_dump())
     if food is None:
         _not_found("Food")
     return food
 
 
 @app.delete("/api/safe-foods/{food_id}", status_code=204)
-def delete_safe_food(food_id: str):
-    if not sfl.delete_safe_food(food_id):
+def delete_safe_food(user_id: UserId, food_id: str):
+    if not sfl.delete_safe_food(user_id, food_id):
         _not_found("Food")
 
 
@@ -281,39 +355,39 @@ class EventUpdate(BaseModel):
 
 
 @app.get("/api/calendar/events")
-def get_events():
-    cal.sync_daily_logs_to_calendar()
-    return cal.load_events()
+def get_events(user_id: UserId):
+    cal.sync_daily_logs_to_calendar(user_id)
+    return cal.load_events(user_id)
 
 
 @app.post("/api/calendar/events", status_code=201)
-def post_event(body: EventIn):
-    return cal.add_event(body.title.strip(), body.start, body.end, body.allDay)
+def post_event(user_id: UserId, body: EventIn):
+    return cal.add_event(user_id, body.title.strip(), body.start, body.end, body.allDay)
 
 
 @app.put("/api/calendar/events/{event_id}")
-def put_event(event_id: str, body: EventUpdate):
-    event = cal.update_event(event_id, body.model_dump(exclude_none=True))
+def put_event(user_id: UserId, event_id: str, body: EventUpdate):
+    event = cal.update_event(user_id, event_id, body.model_dump(exclude_none=True))
     if event is None:
         _not_found("Event")
     return event
 
 
 @app.delete("/api/calendar/events/{event_id}", status_code=204)
-def delete_event(event_id: str):
-    if not cal.delete_event(event_id):
+def delete_event(user_id: UserId, event_id: str):
+    if not cal.delete_event(user_id, event_id):
         _not_found("Event")
 
 
 @app.post("/api/calendar/clean-stale")
-def clean_stale():
-    cal.clear_stale_synced_events()
-    cal.sync_daily_logs_to_calendar()
-    return cal.load_events()
+def clean_stale(user_id: UserId):
+    cal.clear_stale_synced_events(user_id)
+    cal.sync_daily_logs_to_calendar(user_id)
+    return cal.load_events(user_id)
 
 
 @app.post("/api/calendar/purge-duplicates")
-def purge_duplicates():
+def purge_duplicates(user_id: UserId):
     return {"removed": cal.purge_duplicate_events()}
 
 
@@ -338,9 +412,9 @@ def _record_interaction(*args, **kwargs):
 
 
 @app.post("/api/assistant")
-def run_assistant(body: AssistantRequest):
-    sys_p, usr_p, temp = assistant.build_prompts(**body.model_dump())
-    details = (body.mode, body.energy, body.texture, sys_p, usr_p, temp)
+def run_assistant(user_id: UserId, body: AssistantRequest):
+    sys_p, usr_p, temp = assistant.build_prompts(user_id, **body.model_dump())
+    details = (user_id, body.mode, body.energy, body.texture, sys_p, usr_p, temp)
     try:
         response = assistant.generate(sys_p, usr_p, temp)
     except assistant.AssistantError as e:

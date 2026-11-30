@@ -21,10 +21,10 @@ class AssistantError(Exception):
     pass
 
 
-def build_prompts(mode, energy="Medium", texture="Any", task="", text="", system="", user="", temperature=0.2):
+def build_prompts(user_id, mode, energy="Medium", texture="Any", task="", text="", system="", user="", temperature=0.2):
     """Returns (system_prompt, user_prompt, temperature) for an assistant mode."""
     if mode == "food":
-        foods_json = json.dumps(sfl.load_safe_foods())
+        foods_json = json.dumps(sfl.load_safe_foods(user_id))
         sys_p = (
             "You are a helpful peer assistant. Suggest 2 safe foods from this registry "
             f"matching energy '{energy}' and texture '{texture}': {foods_json}"
@@ -86,12 +86,12 @@ def extract_food_suggestions(response):
     return [m.strip() for m in matches[:2] if m.strip()]
 
 
-def record_interaction(mode, energy, texture, sys_prompt, usr_prompt, temperature, response=None, suggestions=(),
+def record_interaction(user_id, mode, energy, texture, sys_prompt, usr_prompt, temperature, response=None, suggestions=(),
                        error=None):
     now = datetime.now()
     with db.transaction() as conn:
         conn.execute(
-            "INSERT INTO assistant_interactions (timestamp, date, mode, energy, texture, model, temperature, "
-            "system_prompt, user_prompt, response, suggestions, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (now.isoformat(), now.strftime("%Y-%m-%d"), mode, energy, texture, MODEL_NAME, temperature, sys_prompt,
+            "INSERT INTO assistant_interactions (user_id, timestamp, date, mode, energy, texture, model, temperature, "
+            "system_prompt, user_prompt, response, suggestions, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (user_id, now.isoformat(), now.strftime("%Y-%m-%d"), mode, energy, texture, MODEL_NAME, temperature, sys_prompt,
              usr_prompt, response, json.dumps(list(suggestions)), error))
