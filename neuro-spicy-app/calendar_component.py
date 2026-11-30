@@ -1,47 +1,48 @@
 import uuid
 from datetime import datetime, timedelta, time
-from json_store import load_json_list, save_json
 
-EVENTS_FILE = "calendar_events.json"
-MEDS_LOG_FILE = "medication_log.json"
-MEAL_LOG_FILE = "meal_log.json"
-ACTIVITY_LOG_FILE = "activity_log.json"
-DISMISSED_SYNCS_FILE = "calendar_dismissed_syncs.json"
+import activity_tracker as act
+import db
+import meal_tracker as meal
+import medication_tracker as med
+
 SYNCED_ID_PREFIXES = ("med_", "meal_", "act_")
+_IS_SYNCED = " OR ".join(f"id LIKE '{p[:-1]}!_%' ESCAPE '!'" for p in SYNCED_ID_PREFIXES)
+
+
+def _to_event(row):
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "start": row["start"],
+        "end": row["end"],
+        "date": row["date"],
+        "allDay": bool(row["all_day"]),
+        "backgroundColor": row["background_color"],
+        "borderColor": row["border_color"],
+    }
+
+
+def _insert_event(conn, event):
+    """Adds an event unless its id was ever used, so deleted synced events aren't re-created."""
+    conn.execute(
+        "INSERT OR IGNORE INTO calendar_events (id, title, start, end, date, all_day, background_color, border_color) "
+        "VALUES (:id, :title, :start, :end, :date, :allDay, :backgroundColor, :borderColor)", event)
 
 
 def load_events():
-    """Loads saved calendar events from disk and validates/normalizes date strings."""
-    validated_events = []
-    for event in load_json_list(EVENTS_FILE):
-        start_str = str(event.get("start", ""))
-
+    """Loads calendar events, normalizing start times that lack their date."""
+    with db.transaction() as conn:
+        rows = conn.execute("SELECT * FROM calendar_events WHERE deleted_at IS NULL ORDER BY position").fetchall()
+    events = []
+    for event in map(_to_event, rows):
         # Guard against malformed start times missing the YYYY-MM-DD date prefix
-        if "T" not in start_str and len(start_str) < 10:
-            stored_date = event.get("date") or event.get("date_str")
-            if stored_date:
-                event["start"] = f"{stored_date}T{start_str}"
-            else:
-                continue  # Drop events missing valid date context to prevent leaking onto today's view
-
-        validated_events.append(event)
-
-    return validated_events
-
-
-def save_events(events):
-    save_json(EVENTS_FILE, events)
-
-
-def load_dismissed_sync_ids():
-    """Ids of synced events the user deleted, so the sync doesn't re-create them."""
-    return set(load_json_list(DISMISSED_SYNCS_FILE))
-
-
-def dismiss_synced_event(event_id):
-    dismissed = load_dismissed_sync_ids()
-    dismissed.add(event_id)
-    save_json(DISMISSED_SYNCS_FILE, sorted(dismissed))
+        if "T" not in event["start"] and len(event["start"]) < 10:
+            if not event["date"]:
+                continue  # Without a date it would leak onto today's view
+            event["start"] = f"{event['date']}T{event['start']}"
+        events.append(event)
+    return events
 
 
 def _extract_item_date_and_time(item, default_time_str="12:00 PM"):
@@ -82,8 +83,6 @@ def _create_iso_range(e_date, e_time, duration_minutes=30):
 
 
 def _med_event(m, today_str):
-    if not m.get("taken"):
-        return None
     e_date, e_time = _extract_item_date_and_time(m, "08:00 AM")
     if e_date != today_str:
         return None
@@ -103,13 +102,13 @@ def _med_event(m, today_str):
     }
 
 
-def _meal_event(meal, today_str):
-    e_date, e_time = _extract_item_date_and_time(meal, "12:00 PM")
+def _meal_event(m, today_str):
+    e_date, e_time = _extract_item_date_and_time(m, "12:00 PM")
     if e_date != today_str:
         return None
-    m_type = meal.get("type", "Meal")
-    m_name = meal.get("name", "Food")
-    stamp = meal.get("timestamp") or f"{e_date}_{meal.get('time', '12:00')}"
+    m_type = m.get("type", "Meal")
+    m_name = m.get("name", "Food")
+    stamp = m.get("timestamp") or f"{e_date}_{m.get('time', '12:00')}"
     start_iso, end_iso = _create_iso_range(e_date, e_time, duration_minutes=30)
     return {
         "id": f"meal_{stamp}_{m_name}".replace(" ", "_"),
@@ -123,13 +122,13 @@ def _meal_event(meal, today_str):
     }
 
 
-def _activity_event(act, today_str):
-    e_date, e_time = _extract_item_date_and_time(act, "05:00 PM")
+def _activity_event(a, today_str):
+    e_date, e_time = _extract_item_date_and_time(a, "05:00 PM")
     if e_date != today_str:
         return None
-    act_name = act.get("name", "Activity")
-    duration = int(act.get("duration") or 30)
-    stamp = act.get("timestamp") or f"{e_date}_{act.get('time', '17:00')}"
+    act_name = a.get("name", "Activity")
+    duration = int(a.get("duration") or 30)
+    stamp = a.get("timestamp") or f"{e_date}_{a.get('time', '17:00')}"
     start_iso, end_iso = _create_iso_range(e_date, e_time, duration_minutes=duration)
     return {
         "id": f"act_{stamp}_{act_name}".replace(" ", "_"),
@@ -149,51 +148,31 @@ def sync_daily_logs_to_calendar():
     at the exact date/time they were logged.
     """
     today_str = datetime.now().strftime("%Y-%m-%d")
-    events = load_events()
-    existing_ids = {e.get("id") for e in events if e.get("id")}
-    existing_ids |= load_dismissed_sync_ids()
-    updated = False
-
-    sources = (
-        (MEDS_LOG_FILE, _med_event),
-        (MEAL_LOG_FILE, _meal_event),
-        (ACTIVITY_LOG_FILE, _activity_event),
-    )
-    for filename, build in sources:
-        for item in load_json_list(filename):
-            if not isinstance(item, dict):
-                continue
-            try:
-                event = build(item, today_str)
-            except (ValueError, TypeError):
-                continue
-            if event and event["id"] not in existing_ids:
-                events.append(event)
-                existing_ids.add(event["id"])
-                updated = True
-
-    if updated:
-        save_events(events)
+    with db.transaction() as conn:
+        sources = (
+            (map(dict, med.doses_on(conn, today_str)), _med_event),
+            (meal.meals_on(conn, today_str), _meal_event),
+            (act.activities_on(conn, today_str), _activity_event),
+        )
+        for items, build in sources:
+            for item in items:
+                try:
+                    event = build(item, today_str)
+                except (ValueError, TypeError):
+                    continue
+                if event:
+                    _insert_event(conn, event)
 
 
 def clear_stale_synced_events():
-    """Removes all synced events, keeping only ones the user created by hand."""
-    events = load_events()
-    save_events([e for e in events if not str(e.get("id", "")).startswith(SYNCED_ID_PREFIXES)])
+    """Removes all synced events, keeping ones the user created by hand and records of deleted ones."""
+    with db.transaction() as conn:
+        conn.execute(f"DELETE FROM calendar_events WHERE deleted_at IS NULL AND ({_IS_SYNCED})")
 
 
 def purge_duplicate_events():
-    events = load_events()
-    cleaned, seen = [], set()
-    for e in events:
-        eid = e.get("id")
-        if eid and eid in seen:
-            continue
-        if eid:
-            seen.add(eid)
-        cleaned.append(e)
-    save_events(cleaned)
-    return len(events) - len(cleaned)
+    """Event ids are unique in the database, so there is never anything left to purge."""
+    return 0
 
 
 def add_event(title, start, end, all_day):
@@ -208,33 +187,28 @@ def add_event(title, start, end, all_day):
         "backgroundColor": "#6366F1",
         "borderColor": "#4338CA",
     }
-    events = load_events()
-    events.append(event)
-    save_events(events)
+    with db.transaction() as conn:
+        _insert_event(conn, event)
     return event
 
 
 def update_event(event_id, changes):
-    events = load_events()
-    for e in events:
-        if e.get("id") == event_id:
-            e.update(changes)
-            if "start" in changes:
-                e["date"] = str(changes["start"])[:10]
-            save_events(events)
-            return e
-    return None
+    with db.transaction() as conn:
+        row = conn.execute("SELECT * FROM calendar_events WHERE id = ? AND deleted_at IS NULL", (event_id,)).fetchone()
+        if row is None:
+            return None
+        event = {**_to_event(row), **changes}
+        if "start" in changes:
+            event["date"] = str(changes["start"])[:10]
+        conn.execute("UPDATE calendar_events SET title = :title, start = :start, end = :end, date = :date, "
+                     "all_day = :allDay WHERE id = :id", event)
+        return event
 
 
 def delete_event(event_id):
-    events = load_events()
-    remaining = [e for e in events if e.get("id") != event_id]
-    if len(remaining) == len(events):
-        return False
-    save_events(remaining)
-    if event_id.startswith(SYNCED_ID_PREFIXES):
-        dismiss_synced_event(event_id)
-    return True
+    with db.transaction() as conn:
+        return conn.execute("UPDATE calendar_events SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                            (datetime.now().isoformat(), event_id)).rowcount > 0
 
 
 def _to_local(iso_str):

@@ -2,7 +2,11 @@
 import json
 import os
 import re
+from datetime import datetime
+
 import requests
+
+import db
 import safe_food_library as sfl
 
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
@@ -80,3 +84,14 @@ def extract_food_suggestions(response):
     """Pulls bolded item names (preferably from a numbered list) out of a food suggestion."""
     matches = re.findall(r"\d+\.\s*\*\*([^*]+)\*\*", response) or re.findall(r"\*\*([^*]+)\*\*", response)
     return [m.strip() for m in matches[:2] if m.strip()]
+
+
+def record_interaction(mode, energy, texture, sys_prompt, usr_prompt, temperature, response=None, suggestions=(),
+                       error=None):
+    now = datetime.now()
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO assistant_interactions (timestamp, date, mode, energy, texture, model, temperature, "
+            "system_prompt, user_prompt, response, suggestions, error) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now.isoformat(), now.strftime("%Y-%m-%d"), mode, energy, texture, MODEL_NAME, temperature, sys_prompt,
+             usr_prompt, response, json.dumps(list(suggestions)), error))

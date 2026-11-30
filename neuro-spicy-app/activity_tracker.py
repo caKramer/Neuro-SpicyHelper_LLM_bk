@@ -1,42 +1,46 @@
 from datetime import datetime
-from json_store import load_json_list, save_json
 
-ACTIVITY_LOG_FILE = "activity_log.json"
-
-
-def load_activity_log():
-    return load_json_list(ACTIVITY_LOG_FILE)
+import db
 
 
-def save_activity_log(log):
-    save_json(ACTIVITY_LOG_FILE, log)
+def _to_entry(row):
+    return {
+        "timestamp": row["timestamp"],
+        "date_str": row["date"],
+        "time_str": row["time"],
+        "time": row["time"],
+        "name": row["name"],
+        "duration": row["duration"],
+        "intensity": row["intensity"],
+        "sensory": row["sensory"],
+    }
 
 
-def _is_today(entry, today_str):
-    return entry.get("date_str") == today_str or str(entry.get("timestamp", "")).startswith(today_str)
+def activities_on(conn, date):
+    return [_to_entry(r) for r in conn.execute("SELECT * FROM activities WHERE date = ? ORDER BY id", (date,))]
 
 
 def today_activities():
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    return [a for a in load_activity_log() if _is_today(a, today_str)]
+    with db.transaction() as conn:
+        return activities_on(conn, datetime.now().strftime("%Y-%m-%d"))
 
 
 def log_activity(name, duration=0, intensity="N/A", sensory="N/A"):
     now = datetime.now()
-    entry = {
+    row = {
         "timestamp": now.isoformat(),
-        "date_str": now.strftime("%Y-%m-%d"),
-        "time_str": now.strftime("%I:%M %p"),
+        "date": now.strftime("%Y-%m-%d"),
         "time": now.strftime("%I:%M %p"),
         "name": name,
         "duration": duration,
         "intensity": intensity,
         "sensory": sensory,
     }
-    activities = load_activity_log()
-    activities.append(entry)
-    save_activity_log(activities)
-    return entry
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO activities (timestamp, date, time, name, duration, intensity, sensory) "
+            "VALUES (:timestamp, :date, :time, :name, :duration, :intensity, :sensory)", row)
+    return _to_entry(row)
 
 
 def log_wake_sleep_event(name):

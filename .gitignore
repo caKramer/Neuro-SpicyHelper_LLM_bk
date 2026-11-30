@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 neuro-spicy-app/model/*.safetensors
 neuro-spicy-app/model/.cache/
+neuro-spicy-app/*.db
+neuro-spicy-app/*.db-wal
+neuro-spicy-app/*.db-shm
+.env
+backup.db

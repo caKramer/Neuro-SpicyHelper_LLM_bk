@@ -1,22 +1,3 @@
-import os
-import sys
-
-import pytest
-
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-import json_store  # noqa: E402
-
-
-@pytest.fixture
-def client(tmp_path, monkeypatch):
-    monkeypatch.setattr(json_store, "DATA_DIR", str(tmp_path))
-    from fastapi.testclient import TestClient
-    import api
-
-    return TestClient(api.app)
-
-
 def test_settings_defaults_and_update(client):
     s = client.get("/api/settings").json()
     assert s["user_name"] == ""

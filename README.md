@@ -10,9 +10,23 @@ Tuned model pushed to [HuggingFace/ck-star](https://huggingface.co/ck-star/llama
 
 Application:
 Angular web frontend (`neuro-spicy-app/frontend`) backed by a FastAPI REST API (`neuro-spicy-app/api.py`).
-App data is stored in the JSON files in `neuro-spicy-app/`; the Decision Assistant calls the model through Ollama.
+App data is stored in a SQLite database; the Decision Assistant calls the model through Ollama.
 
-## Setup
+## Run with Docker
+
+Requires Docker, and [Ollama](https://ollama.com) on the host with the model imported (`neuro-spicy-app/setup_model.sh`).
+Ollama stays outside the container because Docker on macOS can't use the GPU.
+
+```bash
+docker compose up --build -d   # open http://localhost:8000
+docker compose down            # stop; data is kept. Adding -v deletes the database permanently
+```
+
+Settings, via the environment or a `.env` file next to `docker-compose.yml`: `TZ` (default `America/Chicago`; decides
+when a new day starts), `PORT`, `OLLAMA_URL` and `OLLAMA_MODEL`. On Linux, Ollama must listen on more than
+127.0.0.1 (`OLLAMA_HOST=0.0.0.0`) for the container to reach it.
+
+## Setup without Docker
 
 Requires Python 3.13, Node.js 22+ and [Ollama](https://ollama.com).
 
@@ -42,8 +56,25 @@ python -m pytest tests                    # backend, in neuro-spicy-app/
 cd frontend && npx ng test --watch=false  # frontend
 ```
 
-Set `NEURO_SPICY_DATA_DIR` to keep the JSON data files somewhere other than `neuro-spicy-app/`, and
+Set `NEURO_SPICY_DATA_DIR` to keep the database somewhere other than `neuro-spicy-app/`, and
 `OLLAMA_URL` / `OLLAMA_MODEL` to point the assistant at a different Ollama server or model.
+
+## Data
+
+Everything is in `neuro_spicy.db`: in the `data` volume under Docker, otherwise in `neuro-spicy-app/`. These are two
+separate databases. Every dose, spoons/water change, meal, activity and assistant exchange (including its text) is
+kept with a timestamp; removed medications, foods, events and shopping items are marked as removed, not erased.
+The tables are defined in `neuro-spicy-app/db.py`.
+
+When a database is first created, the older JSON data files are imported into it. They are only read, never changed,
+and are ignored from then on. `NEURO_SPICY_IMPORT_DIR` sets where to look (default: the data directory).
+
+Back up the Docker database to `backup.db`:
+
+```bash
+docker compose exec app python -c "import sqlite3; sqlite3.connect('/data/neuro_spicy.db').execute(\"VACUUM INTO '/tmp/backup.db'\")"
+docker compose cp app:/tmp/backup.db backup.db && docker compose exec app rm /tmp/backup.db
+```
 
 ## 2 Options to run:
 
@@ -74,7 +105,7 @@ ollama list
 ollama run llama3.2-3b-ft
 ```
   - pip install requirements.txt
-  - build the frontend and run the app as described in [Setup](#setup)
+  - build the frontend and run the app as described in [Setup without Docker](#setup-without-docker)
 - Run in Jupyter lab
   - pull near-spicyHelper Jupyter notebook & run
 

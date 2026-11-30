@@ -2,7 +2,10 @@
 
 Run with:  uvicorn api:app --reload --port 8000
 """
+import logging
 import os
+import sqlite3
+from contextlib import asynccontextmanager
 from typing import Literal, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -14,11 +17,21 @@ import activity_tracker as act
 import assistant
 import calendar_component as cal
 import dashboard_state as dash
+import db
 import meal_tracker as meal
 import medication_tracker as med
 import safe_food_library as sfl
 
-app = FastAPI(title="Neuro-Spicy Support Assistant API")
+logger = logging.getLogger("uvicorn.error")
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    db.initialize()  # fail at startup, not on the first request, if the import or database is broken
+    yield
+
+
+app = FastAPI(title="Neuro-Spicy Support Assistant API", lifespan=lifespan)
 
 # The Angular dev server (ng serve) runs on :4200 and proxies /api, but allow direct calls too.
 app.add_middleware(
@@ -31,6 +44,13 @@ app.add_middleware(
 
 def _not_found(what):
     raise HTTPException(status_code=404, detail=f"{what} not found")
+
+
+@app.get("/api/health")
+def health():
+    with db.transaction() as conn:
+        conn.execute("SELECT 1")
+    return {"status": "ok"}
 
 
 # ---------------------------------------------------------------- settings
@@ -309,14 +329,25 @@ class AssistantRequest(BaseModel):
     temperature: float = Field(0.2, ge=0.0, le=1.0)
 
 
+def _record_interaction(*args, **kwargs):
+    """Saving history must not cost the user their answer."""
+    try:
+        assistant.record_interaction(*args, **kwargs)
+    except sqlite3.Error:
+        logger.exception("Could not save the assistant interaction")
+
+
 @app.post("/api/assistant")
 def run_assistant(body: AssistantRequest):
+    sys_p, usr_p, temp = assistant.build_prompts(**body.model_dump())
+    details = (body.mode, body.energy, body.texture, sys_p, usr_p, temp)
     try:
-        sys_p, usr_p, temp = assistant.build_prompts(**body.model_dump())
         response = assistant.generate(sys_p, usr_p, temp)
     except assistant.AssistantError as e:
+        _record_interaction(*details, error=str(e))
         raise HTTPException(status_code=502, detail=str(e))
     suggestions = assistant.extract_food_suggestions(response) if body.mode == "food" else []
+    _record_interaction(*details, response=response, suggestions=suggestions)
     return {"response": response, "suggestions": suggestions}
 
 

@@ -1,10 +1,9 @@
 """User settings (name, tile colors, grid layout) and today's capacity counters."""
+import json
 from datetime import datetime
-import meal_tracker as meal
-from json_store import load_json, save_json
 
-SETTINGS_FILE = "widget_settings.json"
-CAPACITY_STATE_FILE = "capacity_state.json"
+import db
+import meal_tracker as meal
 
 TILE_IDS = ("calendar", "activity", "meal", "foods")
 
@@ -53,10 +52,8 @@ def clean_layout(layout):
     return clean
 
 
-def load_settings():
-    data = load_json(SETTINGS_FILE, {})
-    if not isinstance(data, dict):
-        data = {}
+def _read_settings(conn):
+    data = {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT * FROM app_settings")}
     colors = {k: dict(v) for k, v in DEFAULT_COLORS.items()}
     for tile, pair in (data.get("colors") or {}).items():
         if tile in colors and isinstance(pair, dict):
@@ -68,25 +65,28 @@ def load_settings():
     }
 
 
-def save_settings(settings):
-    save_json(SETTINGS_FILE, settings)
+def load_settings():
+    with db.transaction() as conn:
+        return _read_settings(conn)
 
 
 def update_settings(changes):
-    settings = load_settings()
-    if "user_name" in changes and changes["user_name"] is not None:
-        settings["user_name"] = str(changes["user_name"])
-    if changes.get("colors"):
-        for tile, pair in changes["colors"].items():
-            if tile in settings["colors"] and isinstance(pair, dict):
-                settings["colors"][tile].update({k: str(v) for k, v in pair.items() if k in ("bg", "text")})
-    if changes.get("layout") is not None:
-        layout = clean_layout(changes["layout"])
-        if layout is None:
-            raise ValueError("layout must contain exactly the calendar, activity, meal and foods tiles")
-        settings["layout"] = layout
-    save_settings(settings)
-    return settings
+    with db.transaction() as conn:
+        settings = _read_settings(conn)
+        if "user_name" in changes and changes["user_name"] is not None:
+            settings["user_name"] = str(changes["user_name"])
+        if changes.get("colors"):
+            for tile, pair in changes["colors"].items():
+                if tile in settings["colors"] and isinstance(pair, dict):
+                    settings["colors"][tile].update({k: str(v) for k, v in pair.items() if k in ("bg", "text")})
+        if changes.get("layout") is not None:
+            layout = clean_layout(changes["layout"])
+            if layout is None:
+                raise ValueError("layout must contain exactly the calendar, activity, meal and foods tiles")
+            settings["layout"] = layout
+        for key, value in settings.items():
+            conn.execute("INSERT OR REPLACE INTO app_settings VALUES (?,?)", (key, json.dumps(value)))
+        return settings
 
 
 def reset_layout():
@@ -97,43 +97,49 @@ def _today():
     return datetime.now().strftime("%Y-%m-%d")
 
 
-def _load_raw_capacity():
-    """Today's counters plus whether they need writing; spoons and water start fresh each day."""
-    default_state = {"spoons_count": MAX_SPOONS, "water_count": 0, "synced_drink_count": 0, "date": _today()}
-    data = load_json(CAPACITY_STATE_FILE, None)
-    # Files saved before dates were tracked are treated as today's
-    if not isinstance(data, dict) or data.get("date", _today()) != _today():
-        return default_state, True
-    stale = "date" not in data
-    for key, default in default_state.items():
-        data.setdefault(key, default)
-    return data, stale
-
-
-def load_capacity():
+def _read_capacity(conn):
     """
-    Loads today's capacity and folds in any drinks logged in the meal tracker
-    since the last check, so logging a drink bumps the hydration count.
+    Today's capacity, folding in any drinks logged in the meal tracker since the last check, so
+    logging a drink bumps the hydration count. Spoons and water start fresh each day.
     """
-    state, dirty = _load_raw_capacity()
-    drinks = meal.count_drinks_today()
+    today = _today()
+    row = conn.execute("SELECT * FROM daily_capacity WHERE date = ?", (today,)).fetchone()
+    state = dict(row) if row else {
+        "date": today, "spoons_count": MAX_SPOONS, "water_count": 0, "synced_drink_count": 0}
+    before = state["water_count"]
+    drinks = meal.count_drinks_on(conn, today)
     new_drinks = drinks - state["synced_drink_count"]
     if new_drinks > 0:
         state["water_count"] = min(MAX_WATER, state["water_count"] + new_drinks)
-    if dirty or drinks != state["synced_drink_count"]:
+    if row is None or new_drinks:
         state["synced_drink_count"] = drinks
-        save_json(CAPACITY_STATE_FILE, state)
+        _write_capacity(conn, state, changed=state["water_count"] != before)
     return state
+
+
+def _write_capacity(conn, state, changed):
+    conn.execute("INSERT OR REPLACE INTO daily_capacity (date, spoons_count, water_count, synced_drink_count) "
+                 "VALUES (:date, :spoons_count, :water_count, :synced_drink_count)", state)
+    if changed:
+        conn.execute("INSERT INTO capacity_changes (timestamp, date, spoons_count, water_count) VALUES (?,?,?,?)",
+                     (datetime.now().isoformat(), state["date"], state["spoons_count"], state["water_count"]))
+
+
+def load_capacity():
+    with db.transaction() as conn:
+        return _read_capacity(conn)
 
 
 def update_capacity(spoons=None, water=None):
-    state = load_capacity()
-    if spoons is not None:
-        state["spoons_count"] = max(0, min(MAX_SPOONS, int(spoons)))
-    if water is not None:
-        state["water_count"] = max(0, min(MAX_WATER, int(water)))
-    save_json(CAPACITY_STATE_FILE, state)
-    return state
+    with db.transaction() as conn:
+        state = _read_capacity(conn)
+        before = (state["spoons_count"], state["water_count"])
+        if spoons is not None:
+            state["spoons_count"] = max(0, min(MAX_SPOONS, int(spoons)))
+        if water is not None:
+            state["water_count"] = max(0, min(MAX_WATER, int(water)))
+        _write_capacity(conn, state, changed=(state["spoons_count"], state["water_count"]) != before)
+        return state
 
 
 def energy_from_spoons(spoons):

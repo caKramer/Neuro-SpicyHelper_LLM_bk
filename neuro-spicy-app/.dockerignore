@@ -1,0 +1,10 @@
+# Only what the image needs. Personal data (*.json, *.db) and model weights must never be baked in.
+*
+!*.py
+!requirements.txt
+!frontend
+frontend/node_modules
+frontend/dist
+frontend/.angular
+frontend/.vscode
+**/.DS_Store

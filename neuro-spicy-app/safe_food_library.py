@@ -1,8 +1,7 @@
 import uuid
-from json_store import load_json, load_json_list, save_json
+from datetime import datetime
 
-SAFE_FOODS_FILE = "safe_foods.json"
-SHOPPING_FILE = "shopping_list.json"
+import db
 
 FOOD_FIELDS = ("name", "category", "texture", "taste", "temp", "effort", "notes")
 
@@ -44,65 +43,85 @@ def new_food_id():
     return f"food_{uuid.uuid4().hex[:8]}"
 
 
-def load_safe_foods():
-    data = load_json(SAFE_FOODS_FILE, None)
-    if data is None:
-        save_safe_foods(DEFAULT_SAFE_FOODS)
-        return [dict(f) for f in DEFAULT_SAFE_FOODS]
-    if not isinstance(data, list):
-        return [dict(f) for f in DEFAULT_SAFE_FOODS]
-
-    # Auto-backfill missing IDs for existing legacy records
-    updated = False
-    for item in data:
-        if not item.get("id"):
-            item["id"] = new_food_id()
-            updated = True
-    if updated:
-        save_safe_foods(data)
-    return data
-
-
-def save_safe_foods(foods_list):
-    save_json(SAFE_FOODS_FILE, foods_list)
-
-
 def clean_food(record):
     food = {k: str(record.get(k, "") or "").strip() for k in FOOD_FIELDS}
     food["id"] = str(record.get("id") or new_food_id())
     return food
 
 
+def insert_food(conn, food):
+    conn.execute(
+        "INSERT INTO safe_foods (id, name, category, texture, taste, temp, effort, notes) "
+        "VALUES (:id, :name, :category, :texture, :taste, :temp, :effort, :notes)", food)
+
+
+def load_safe_foods():
+    with db.transaction() as conn:
+        rows = conn.execute("SELECT * FROM safe_foods WHERE deleted_at IS NULL ORDER BY position")
+        return [{k: r[k] for k in ("id", *FOOD_FIELDS)} for r in rows]
+
+
 def add_safe_food(record):
-    foods = load_safe_foods()
     food = clean_food({**record, "id": None})
-    foods.append(food)
-    save_safe_foods(foods)
+    with db.transaction() as conn:
+        insert_food(conn, food)
     return food
 
 
 def update_safe_food(food_id, record):
-    foods = load_safe_foods()
-    for i, food in enumerate(foods):
-        if food.get("id") == food_id:
-            foods[i] = clean_food({**record, "id": food_id})
-            save_safe_foods(foods)
-            return foods[i]
-    return None
+    food = clean_food({**record, "id": food_id})
+    with db.transaction() as conn:
+        updated = conn.execute(
+            "UPDATE safe_foods SET name = :name, category = :category, texture = :texture, taste = :taste, "
+            "temp = :temp, effort = :effort, notes = :notes WHERE id = :id AND deleted_at IS NULL", food).rowcount
+    return food if updated else None
 
 
 def delete_safe_food(food_id):
-    foods = load_safe_foods()
-    remaining = [f for f in foods if f.get("id") != food_id]
-    if len(remaining) == len(foods):
-        return False
-    save_safe_foods(remaining)
-    return True
+    with db.transaction() as conn:
+        return conn.execute("UPDATE safe_foods SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+                            (datetime.now().isoformat(), food_id)).rowcount > 0
+
+
+def _active_shopping_rows(conn):
+    return conn.execute("SELECT * FROM shopping_items WHERE removed_at IS NULL ORDER BY position, id").fetchall()
 
 
 def load_shopping_list():
-    return load_json_list(SHOPPING_FILE)
+    with db.transaction() as conn:
+        return [{"item": r["item"], "category": r["category"], "bought": bool(r["bought"])}
+                for r in _active_shopping_rows(conn)]
 
 
 def save_shopping_list(items):
-    save_json(SHOPPING_FILE, items)
+    """
+    Makes `items` the current list. Items already on it keep their row, so when each was added,
+    bought and removed stays on record.
+    """
+    now = datetime.now().isoformat()
+    with db.transaction() as conn:
+        current = _active_shopping_rows(conn)
+        matched = {}
+        # Among duplicates, prefer the row whose bought state is unchanged
+        for same_state in (True, False):
+            for position, item in enumerate(items):
+                if position in matched:
+                    continue
+                row = next((r for r in current if r["item"] == item["item"] and r["category"] == item["category"]
+                            and (not same_state or bool(r["bought"]) == item["bought"])), None)
+                if row is not None:
+                    matched[position] = row
+                    current.remove(row)
+        for position, item in enumerate(items):
+            row = matched.get(position)
+            if row is None:
+                conn.execute(
+                    "INSERT INTO shopping_items (position, item, category, bought, added_at, bought_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (position, item["item"], item["category"], item["bought"], now, now if item["bought"] else None))
+                continue
+            bought_at = row["bought_at"] if bool(row["bought"]) == item["bought"] else (now if item["bought"] else None)
+            conn.execute("UPDATE shopping_items SET position = ?, bought = ?, bought_at = ? WHERE id = ?",
+                         (position, item["bought"], bought_at, row["id"]))
+        for row in current:
+            conn.execute("UPDATE shopping_items SET removed_at = ? WHERE id = ?", (now, row["id"]))
