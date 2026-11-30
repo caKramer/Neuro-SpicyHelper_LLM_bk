@@ -1,6 +1,6 @@
 # Model bundle: llama3.2-3b-ft
 
-Fine-tuned Llama 3.2 3B Instruct used by the Decision Assistant in `app.py`, which calls it through
+Fine-tuned Llama 3.2 3B Instruct used by the Decision Assistant in `assistant.py`, which calls it through
 Ollama as `llama3.2-3b-ft`.
 
 - **Source:** Hugging Face [ck-star/llama-3.2-3b-instruct-ft](https://huggingface.co/ck-star/llama-3.2-3b-instruct-ft)
@@ -47,6 +47,6 @@ The patched `config.json` copies the same values to the top-level `rope_theta` a
 
 ## How the app calls it
 
-`app.py` sends a raw Llama 3 prompt to `http://127.0.0.1:11434/api/generate` with
+`assistant.py` sends a raw Llama 3 prompt to `http://127.0.0.1:11434/api/generate` with
 `"raw": true`, so Ollama's prompt template is bypassed. Stop tokens: `<|eot_id|>`, `<|eom_id|>`,
 `<|start_header_id|>`, `<|end_header_id|>`.

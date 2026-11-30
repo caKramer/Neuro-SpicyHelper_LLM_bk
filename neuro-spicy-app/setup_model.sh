@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Imports the fine-tuned model in model/ into Ollama as "llama3.2-3b-ft" (the name app.py uses).
+# Imports the fine-tuned model in model/ into Ollama as "llama3.2-3b-ft" (the name assistant.py uses).
 # Requires: ollama (running) and the Hugging Face CLI (`pip install huggingface_hub`).
 # See model/README.md for details, including why model/config.json is patched.
 set -euo pipefail

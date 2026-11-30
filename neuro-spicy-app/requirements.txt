@@ -1,11 +1,5 @@
-streamlit==1.64.0
-streamlit-elements==0.1.0
-streamlit-calendar==1.4.0
-streamlit-option-menu==0.4.0
-streamlit-shadcn-ui==1.4.0
-streamlit-autorefresh==1.0.1
-st-annotated-text==4.0.2
-pandas==3.0.6
+fastapi==0.165.0
+uvicorn[standard]==0.55.0
 requests==2.34.2
-transformers==5.17.0
-torch==2.14.0
+pytest==9.2.0
+httpx==0.29.0

@@ -4,3 +4,20 @@ __pycache__/
 .venv/
 neuro-spicy-app/model/*.safetensors
 neuro-spicy-app/model/.cache/
+neuro-spicy-app/*.db
+neuro-spicy-app/*.db-wal
+neuro-spicy-app/*.db-shm
+.env
+backup.db
+# Personal data: the JSON files from before the database, and a local backup of them
+neuro-spicy-app/activity_log.json
+neuro-spicy-app/calendar_events.json
+neuro-spicy-app/capacity_state.json
+neuro-spicy-app/meal_log.json
+neuro-spicy-app/meals_logged.json
+neuro-spicy-app/medication_log.json
+neuro-spicy-app/safe_foods.json
+neuro-spicy-app/shopping_list.json
+neuro-spicy-app/widget_settings.json
+neuro-spicy-app/calendar_dismissed_syncs.json
+json-backup/

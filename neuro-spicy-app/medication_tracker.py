@@ -1,27 +1,37 @@
-import json
-import os
 from datetime import datetime
-import streamlit as st
-from json_store import save_json
 
-MEDS_LOG_FILE = "medication_log.json"
+import db
 
 
-def load_medications():
-    """Loads medication entries from the JSON file."""
-    if not os.path.exists(MEDS_LOG_FILE):
-        return []
-    try:
-        with open(MEDS_LOG_FILE, "r") as f:
-            data = json.load(f)
-            return data if isinstance(data, list) else []
-    except (json.JSONDecodeError, ValueError):
-        return []
+def _active_rows(conn, user_id):
+    return conn.execute("SELECT * FROM medications WHERE user_id = ? AND removed_at IS NULL ORDER BY id",
+                        (user_id,)).fetchall()
 
 
-def save_medications(meds):
-    """Saves medication entries to the JSON file."""
-    save_json(MEDS_LOG_FILE, meds)
+def _row_at(conn, user_id, index):
+    """The API addresses medications by their position in the active list."""
+    rows = _active_rows(conn, user_id)
+    return rows[index] if 0 <= index < len(rows) else None
+
+
+def load_medications(user_id):
+    """Active medications, each with its most recent dose."""
+    with db.transaction() as conn:
+        meds = []
+        for m in _active_rows(conn, user_id):
+            dose = conn.execute(
+                "SELECT * FROM medication_doses WHERE medication_id = ? AND undone_at IS NULL ORDER BY id DESC LIMIT 1",
+                (m["id"],)).fetchone()
+            meds.append({
+                "name": m["name"],
+                "dosage": m["dosage"],
+                "time": m["time"],
+                "taken": dose is not None,
+                "logged_at_time": dose["time"] if dose else None,
+                "date_str": dose["date"] if dose else None,
+                "timestamp": dose["timestamp"] if dose else None,
+            })
+        return meds
 
 
 def is_taken_today(med):
@@ -29,87 +39,50 @@ def is_taken_today(med):
     return bool(med.get("taken")) and med.get("date_str") == datetime.now().strftime("%Y-%m-%d")
 
 
-def log_medication_taken(med_index):
-    """Marks a medication as taken and records the exact current timestamp."""
-    meds = load_medications()
-    if 0 <= med_index < len(meds):
-        now = datetime.now()
-        meds[med_index]["taken"] = True
-        meds[med_index]["logged_at_time"] = now.strftime("%I:%M %p").lstrip("0")
-        meds[med_index]["date_str"] = now.strftime("%Y-%m-%d")
-        meds[med_index]["timestamp"] = now.isoformat()
-        save_medications(meds)
+def doses_on(conn, user_id, date):
+    return conn.execute(
+        "SELECT * FROM medication_doses WHERE user_id = ? AND date = ? AND undone_at IS NULL ORDER BY id",
+        (user_id, date)).fetchall()
+
+
+def add_medication(user_id, name, dosage, sched_time):
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO medications (user_id, name, dosage, time) VALUES (?,?,?,?)",
+                     (user_id, name, dosage, sched_time))
+
+
+def log_medication_taken(user_id, med_index):
+    """Records a dose with the exact current timestamp."""
+    now = datetime.now()
+    with db.transaction() as conn:
+        med = _row_at(conn, user_id, med_index)
+        if med is None:
+            return False
+        conn.execute(
+            "INSERT INTO medication_doses (user_id, medication_id, name, dosage, timestamp, date, time) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (user_id, med["id"], med["name"], med["dosage"], now.isoformat(), now.strftime("%Y-%m-%d"),
+             now.strftime("%I:%M %p").lstrip("0")))
         return True
-    return False
 
 
-def render_medication_tracker():
-    """Renders medication content directly without adding an inner @st.dialog decorator."""
-    st.subheader("💊 Medication Tracker")
-
-    meds = load_medications()
-
-    # --- ADD NEW MEDICATION FORM ---
-    with st.expander("➕ Add New Medication Schedule", expanded=False):
-        with st.form("add_med_form", clear_on_submit=True):
-            med_name = st.text_input("Medication Name", placeholder="e.g. Advil, Vitamin D")
-            dosage = st.text_input("Dosage", placeholder="e.g. 200mg, 1 tablet")
-            sched_time = st.time_input("Scheduled Time", datetime.now().time())
-
-            submitted = st.form_submit_button("Add Medication", use_container_width=True)
-
-            if submitted:
-                if med_name.strip():
-                    new_med = {
-                        "name": med_name.strip(),
-                        "dosage": dosage.strip(),
-                        "time": sched_time.strftime("%I:%M %p").lstrip("0"),
-                        "taken": False,
-                        "logged_at_time": None
-                    }
-                    meds.append(new_med)
-                    save_medications(meds)
-                    st.toast(f"Added {med_name.strip()} to schedule!", icon="💊")
-                    st.rerun()
-                else:
-                    st.warning("Please enter a medication name.")
-
-    st.divider()
-
-    # --- MEDICATION LIST AND LOGGING ---
-    if meds:
-        st.write("**Today's Medications:**")
-        for idx, med in enumerate(meds):
-            col1, col2, col3 = st.columns([3, 2, 2])
-
-            with col1:
-                st.markdown(f"**{med.get('name')}** (`{med.get('dosage', 'N/A')}`)")
-                st.caption(f"Scheduled: {med.get('time', 'N/A')}")
-
-            with col2:
-                if is_taken_today(med):
-                    logged_time = med.get("logged_at_time", "N/A")
-                    st.success(f"Taken at {logged_time}")
-                else:
-                    st.info("Pending")
-
-            with col3:
-                if not is_taken_today(med):
-                    if st.button("Mark Taken", key=f"med_btn_{idx}", use_container_width=True):
-                        log_medication_taken(idx)
-                        st.toast(f"Logged {med.get('name')} as taken!", icon="✅")
-                        st.rerun()
-                else:
-                    if st.button("Reset", key=f"med_reset_btn_{idx}", use_container_width=True):
-                        meds[idx]["taken"] = False
-                        meds[idx]["logged_at_time"] = None
-                        save_medications(meds)
-                        st.rerun()
-            st.divider()
-    else:
-        st.info("No medications added yet. Use the form above to schedule your doses.")
+def reset_medication(user_id, med_index):
+    """Marks today's doses as logged by mistake; earlier days are untouched."""
+    now = datetime.now()
+    with db.transaction() as conn:
+        med = _row_at(conn, user_id, med_index)
+        if med is None:
+            return False
+        conn.execute(
+            "UPDATE medication_doses SET undone_at = ? WHERE medication_id = ? AND date = ? AND undone_at IS NULL",
+            (now.isoformat(), med["id"], now.strftime("%Y-%m-%d")))
+        return True
 
 
-def render_medication_dialog():
-    """Alias pointing to render_medication_tracker for backwards compatibility."""
-    render_medication_tracker()
+def delete_medication(user_id, med_index):
+    with db.transaction() as conn:
+        med = _row_at(conn, user_id, med_index)
+        if med is None:
+            return False
+        conn.execute("UPDATE medications SET removed_at = ? WHERE id = ?", (datetime.now().isoformat(), med["id"]))
+        return True

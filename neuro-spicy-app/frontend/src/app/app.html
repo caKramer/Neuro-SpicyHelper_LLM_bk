@@ -1,0 +1,21 @@
+@if (session.user()) {
+  <app-home />
+} @else if (session.user() === null) {
+  <app-auth />
+} @else if (error()) {
+  <div class="status-page" role="alert">
+    <p>{{ error() }}</p>
+    <button type="button" class="btn primary" (click)="checkSession()">Try again</button>
+  </div>
+} @else {
+  <p class="status-page">Loading…</p>
+}
+
+<div class="toasts" aria-live="polite">
+  @for (t of toast.toasts(); track t.id) {
+    <div class="toast" [class.error]="t.kind === 'error'" role="status">
+      <span>{{ t.text }}</span>
+      <button type="button" class="icon-btn" aria-label="Dismiss" (click)="toast.dismiss(t.id)">✕</button>
+    </div>
+  }
+</div>
