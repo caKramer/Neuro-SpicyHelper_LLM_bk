@@ -1,0 +1,82 @@
+"""Decision Assistant: builds prompts for each mode and runs them on the local Ollama model."""
+import json
+import os
+import re
+import requests
+import safe_food_library as sfl
+
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+MODEL_NAME = os.environ.get("OLLAMA_MODEL", "llama3.2-3b-ft")
+
+MODES = ("food", "task", "overwhelm", "custom")
+
+DEFAULT_CUSTOM_SYSTEM = "You are an empathetic, low-demand assistant. Help the user gently."
+
+
+class AssistantError(Exception):
+    pass
+
+
+def build_prompts(mode, energy="Medium", texture="Any", task="", text="", system="", user="", temperature=0.2):
+    """Returns (system_prompt, user_prompt, temperature) for an assistant mode."""
+    if mode == "food":
+        foods_json = json.dumps(sfl.load_safe_foods())
+        sys_p = (
+            "You are a helpful peer assistant. Suggest 2 safe foods from this registry "
+            f"matching energy '{energy}' and texture '{texture}': {foods_json}"
+        )
+        usr_p = f"Suggest 2 quick safe food ideas for Energy Level: {energy} and Texture Preference: {texture}."
+        return sys_p, usr_p, 0.2
+    if mode == "task":
+        sys_p = "You are a low-demand executive dysfunction coach. Break tasks into 3 tiny, friction-free micro-steps."
+        usr_p = f"Task to break down: {task}" if task.strip() else "Task: Clean my desk space"
+        return sys_p, usr_p, 0.2
+    if mode == "overwhelm":
+        sys_p = "You are a warm, low-demand support assistant. Provide short de-escalation guidance."
+        return sys_p, text, 0.3
+    if mode == "custom":
+        return system or DEFAULT_CUSTOM_SYSTEM, user, float(temperature)
+    raise AssistantError(f"Unknown assistant mode: {mode}")
+
+
+def generate(sys_prompt, usr_prompt, temperature=0.2):
+    clean_sys = str(sys_prompt).strip()
+    clean_usr = str(usr_prompt).strip()
+    if len(clean_usr) < 2:
+        raise AssistantError("Please enter a valid prompt before generating.")
+
+    # Explicit Llama 3 header tokens; raw mode bypasses Ollama's template processing
+    raw_prompt = (
+        f"<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n"
+        f"{clean_sys}<|eot_id|>"
+        f"<|start_header_id|>user<|end_header_id|>\n\n"
+        f"{clean_usr}<|eot_id|>"
+        f"<|start_header_id|>assistant<|end_header_id|>\n\n"
+    )
+    payload = {
+        "model": MODEL_NAME,
+        "prompt": raw_prompt,
+        "raw": True,
+        "stream": False,
+        "keep_alive": 0,
+        "options": {
+            "temperature": float(temperature),
+            "repeat_penalty": 1.18,
+            "top_p": 0.9,
+            "stop": ["<|eot_id|>", "<|eom_id|>", "<|start_header_id|>", "<|end_header_id|>"],
+            "num_predict": 200,
+        },
+    }
+    try:
+        res = requests.post(f"{OLLAMA_URL}/api/generate", json=payload, timeout=60)
+    except requests.RequestException as e:
+        raise AssistantError(f"Could not reach Ollama at {OLLAMA_URL}: {e}") from e
+    if res.status_code != 200:
+        raise AssistantError(f"Ollama returned HTTP {res.status_code}: {res.text}")
+    return str(res.json().get("response", "")).strip() or "No output returned."
+
+
+def extract_food_suggestions(response):
+    """Pulls bolded item names (preferably from a numbered list) out of a food suggestion."""
+    matches = re.findall(r"\d+\.\s*\*\*([^*]+)\*\*", response) or re.findall(r"\*\*([^*]+)\*\*", response)
+    return [m.strip() for m in matches[:2] if m.strip()]
