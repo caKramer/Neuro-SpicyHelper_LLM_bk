@@ -8,37 +8,44 @@ import { StoreService } from '../core/store.service';
   selector: 'app-shopping-dialog',
   imports: [FormsModule],
   template: `
-    <form class="tile-form" (ngSubmit)="add()">
-      <label>
-        Add item
-        <input name="item" [(ngModel)]="newItem" placeholder="e.g. Bananas" />
-      </label>
-      <label>
-        Category
-        <select name="category" [(ngModel)]="newCategory">
-          @for (c of categories; track c) {
-            <option>{{ c }}</option>
-          }
-        </select>
-      </label>
-      <button type="submit" class="btn primary span-2" [disabled]="!newItem.trim()">Add Item</button>
-    </form>
+    @if (items(); as list) {
+      <form class="tile-form" (ngSubmit)="add()">
+        <label>
+          Add item
+          <input name="item" [(ngModel)]="newItem" maxlength="200" placeholder="e.g. Bananas" />
+        </label>
+        <label>
+          Category
+          <select name="category" [(ngModel)]="newCategory">
+            @for (c of categories; track c) {
+              <option>{{ c }}</option>
+            }
+          </select>
+        </label>
+        <button type="submit" class="btn primary span-2" [disabled]="!newItem.trim() || adding()">Add Item</button>
+      </form>
 
-    @if (items().length) {
-      <ul class="rows">
-        @for (entry of items(); track $index) {
-          <li [class.done]="entry.bought">
-            <label class="checkbox grow">
-              <input type="checkbox" [checked]="entry.bought" (change)="toggle($index)" />
-              {{ entry.item }} <small>({{ entry.category }})</small>
-            </label>
-            <button type="button" class="icon-btn" [attr.aria-label]="'Remove ' + entry.item" (click)="remove($index)">🗑️</button>
-          </li>
-        }
-      </ul>
-      <button type="button" class="btn secondary" (click)="clearBought()">Clear bought items</button>
+      @if (list.length) {
+        <ul class="rows">
+          @for (entry of list; track entry.id) {
+            <li [class.done]="entry.bought">
+              <label class="checkbox grow">
+                <input #box type="checkbox" [checked]="entry.bought" (change)="toggle(entry, box)" />
+                {{ entry.item }} <small>({{ entry.category }})</small>
+              </label>
+              <button type="button" class="icon-btn" [attr.aria-label]="'Remove ' + entry.item" (click)="remove(entry)">🗑️</button>
+            </li>
+          }
+        </ul>
+        <button type="button" class="btn secondary" (click)="clearBought()">Clear bought items</button>
+      } @else {
+        <p class="empty">Your shopping list is empty.</p>
+      }
+    } @else if (failed()) {
+      <p class="empty">Your shopping list could not be loaded.</p>
+      <button type="button" class="btn primary" (click)="load()">Try again</button>
     } @else {
-      <p class="empty">Your shopping list is empty.</p>
+      <p class="empty">Loading…</p>
     }
   `,
   styles: `
@@ -59,36 +66,61 @@ export class ShoppingDialog implements OnInit {
   private store = inject(StoreService);
 
   protected categories = SHOPPING_CATEGORIES;
-  protected items = signal<ShoppingItem[]>([]);
+  /** null until loaded */
+  protected items = signal<ShoppingItem[] | null>(null);
+  protected failed = signal(false);
+  protected adding = signal(false);
   protected newItem = '';
   protected newCategory = SHOPPING_CATEGORIES[0];
 
   ngOnInit() {
-    this.store.run(this.api.getShopping(), (items) => this.items.set(items));
+    this.load();
   }
 
-  /** Every change saves immediately; no separate "Save Changes" step to forget. */
-  private save(items: ShoppingItem[]) {
-    this.items.set(items);
-    this.store.run(this.api.saveShopping(items));
+  protected load() {
+    this.failed.set(false);
+    this.store.run(this.api.getShopping(), (items) => this.items.set(items), () => this.failed.set(true));
+  }
+
+  private update(change: (items: ShoppingItem[]) => ShoppingItem[]) {
+    this.items.update((items) => items && change(items));
   }
 
   add() {
     const item = this.newItem.trim();
-    if (!item) return;
-    this.save([...this.items(), { item, category: this.newCategory, bought: false }]);
-    this.newItem = '';
+    if (!item || this.adding()) return;
+    this.adding.set(true);
+    this.store.run(
+      this.api.addShoppingItem({ item, category: this.newCategory }),
+      (added) => {
+        this.update((items) => [...items, added]);
+        this.newItem = '';
+        this.adding.set(false);
+      },
+      () => this.adding.set(false),
+    );
   }
 
-  toggle(index: number) {
-    this.save(this.items().map((it, i) => (i === index ? { ...it, bought: !it.bought } : it)));
+  toggle(entry: ShoppingItem, box: HTMLInputElement) {
+    this.store.run(
+      this.api.setShoppingItemBought(entry.id, box.checked),
+      (changed) => this.update((items) => items.map((it) => (it.id === changed.id ? changed : it))),
+      () => {
+        box.checked = entry.bought;
+        this.load();
+      },
+    );
   }
 
-  remove(index: number) {
-    this.save(this.items().filter((_, i) => i !== index));
+  remove(entry: ShoppingItem) {
+    this.store.run(
+      this.api.deleteShoppingItem(entry.id),
+      () => this.update((items) => items.filter((it) => it.id !== entry.id)),
+      () => this.load(),
+    );
   }
 
   clearBought() {
-    this.save(this.items().filter((it) => !it.bought));
+    this.store.run(this.api.clearBoughtShopping(), (items) => this.items.set(items), () => this.load());
   }
 }

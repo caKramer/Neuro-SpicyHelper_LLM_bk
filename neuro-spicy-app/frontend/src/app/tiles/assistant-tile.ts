@@ -1,5 +1,6 @@
-import { Component, computed, effect, inject, signal } from '@angular/core';
+import { Component, computed, DestroyRef, effect, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import { ApiService } from '../core/api.service';
 import { AssistantMode, AssistantResponse, EnergyLevel, EFFORT_LEVELS } from '../core/models';
 import { describeError, StoreService } from '../core/store.service';
@@ -53,7 +54,7 @@ const MODES: { id: AssistantMode; label: string }[] = [
         @case ('task') {
           <label class="span-2">
             What task feels overwhelming right now?
-            <input name="task" [(ngModel)]="task"
+            <input name="task" maxlength="8000" [(ngModel)]="task"
                    placeholder="e.g. Cleaning the kitchen sink, sending a work email, folding laundry" />
             <small>The assistant will split it into ≤3 tiny steps.</small>
           </label>
@@ -61,18 +62,18 @@ const MODES: { id: AssistantMode; label: string }[] = [
         @case ('overwhelm') {
           <label class="span-2">
             What is overwhelming you right now?
-            <textarea name="overwhelm" rows="3" [(ngModel)]="overwhelm"></textarea>
+            <textarea name="overwhelm" rows="3" maxlength="8000" [(ngModel)]="overwhelm"></textarea>
             <small>Use this when overstimulated or in a brain freeze.</small>
           </label>
         }
         @case ('custom') {
           <label class="span-2">
             System prompt
-            <textarea name="system" rows="2" [(ngModel)]="customSystem"></textarea>
+            <textarea name="system" rows="2" maxlength="8000" [(ngModel)]="customSystem"></textarea>
           </label>
           <label class="span-2">
             User input
-            <textarea name="user" rows="2" [(ngModel)]="customUser"></textarea>
+            <textarea name="user" rows="2" maxlength="8000" [(ngModel)]="customUser"></textarea>
           </label>
           <label class="span-2">
             Temperature: {{ temperature }}
@@ -96,7 +97,7 @@ const MODES: { id: AssistantMode; label: string }[] = [
       @if (r.suggestions.length) {
         <p class="count">Quick actions</p>
         <div class="quick-actions">
-          @for (s of r.suggestions; track s) {
+          @for (s of r.suggestions; track $index) {
             <button type="button" class="btn secondary" (click)="logSuggestion(s)">🍱 Log {{ s }}</button>
           }
         </div>
@@ -151,7 +152,11 @@ export class AssistantTile {
   // Only changes when the spoons-derived level changes, so a manual pick survives unrelated refreshes.
   private spoonsEnergy = computed(() => this.store.capacity()?.energy);
 
+  private request?: Subscription;
+
   constructor() {
+    inject(DestroyRef).onDestroy(() => this.request?.unsubscribe());
+
     // Keep the energy picker in step with the spoons slider, as the Streamlit app did.
     effect(() => {
       const energy = this.spoonsEnergy();
@@ -161,16 +166,19 @@ export class AssistantTile {
 
   setMode(mode: AssistantMode) {
     if (mode === this.mode()) return;
+    this.request?.unsubscribe();
+    this.loading.set(false);
     this.mode.set(mode);
     this.result.set(null);
     this.error.set('');
   }
 
   generate() {
+    this.request?.unsubscribe();
     this.loading.set(true);
     this.error.set('');
     this.result.set(null);
-    this.api
+    this.request = this.api
       .askAssistant({
         mode: this.mode(),
         energy: this.energy,

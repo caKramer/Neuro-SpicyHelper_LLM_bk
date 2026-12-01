@@ -16,7 +16,7 @@ import { ToastService } from '../core/toast.service';
     <form class="tile-form" (ngSubmit)="logActivity()">
       <label>
         Activity Name
-        <input name="name" [(ngModel)]="name" placeholder="e.g. Walking, Stretches, Dancing" required />
+        <input name="name" [(ngModel)]="name" maxlength="200" placeholder="e.g. Walking, Stretches, Dancing" required />
       </label>
       <label>
         Intensity Level

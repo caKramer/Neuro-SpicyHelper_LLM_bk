@@ -31,7 +31,7 @@ const blankFood = (): Omit<SafeFood, 'id'> => ({
 
     @if (adding()) {
       <form class="tile-form add-food" (ngSubmit)="add()">
-        <label>Food name <input name="name" [(ngModel)]="draft.name" required /></label>
+        <label>Food name <input name="name" [(ngModel)]="draft.name" maxlength="200" required /></label>
         <label>Category
           <select name="category" [(ngModel)]="draft.category">
             @for (o of categories; track o) { <option>{{ o }}</option> }
@@ -58,7 +58,7 @@ const blankFood = (): Omit<SafeFood, 'id'> => ({
           </select>
         </label>
         <label class="span-2">Notes / prep tips
-          <input name="notes" [(ngModel)]="draft.notes" placeholder="e.g. Microwave for 90s" />
+          <input name="notes" [(ngModel)]="draft.notes" maxlength="2000" placeholder="e.g. Microwave for 90s" />
         </label>
         <button type="submit" class="btn primary span-2" [disabled]="!draft.name.trim()">Save Food to Registry</button>
       </form>
@@ -76,7 +76,7 @@ const blankFood = (): Omit<SafeFood, 'id'> => ({
           <tbody>
             @for (f of visible(); track f.id) {
               <tr>
-                <td><input [(ngModel)]="f.name" (change)="save(f)" aria-label="Food item" /></td>
+                <td><input [(ngModel)]="f.name" maxlength="200" (change)="save(f)" aria-label="Food item" /></td>
                 <td><select [(ngModel)]="f.category" (change)="save(f)" aria-label="Category">
                   @for (o of categories; track o) { <option>{{ o }}</option> }
                 </select></td>
@@ -92,7 +92,7 @@ const blankFood = (): Omit<SafeFood, 'id'> => ({
                 <td><select [(ngModel)]="f.temp" (change)="save(f)" aria-label="Temperature">
                   @for (o of temps; track o) { <option>{{ o }}</option> }
                 </select></td>
-                <td><input class="notes" [(ngModel)]="f.notes" (change)="save(f)" aria-label="Notes" /></td>
+                <td><input class="notes" [(ngModel)]="f.notes" maxlength="2000" (change)="save(f)" aria-label="Notes" /></td>
                 <td><button type="button" class="icon-btn" [attr.aria-label]="'Delete ' + f.name" (click)="remove(f)">🗑️</button></td>
               </tr>
             }

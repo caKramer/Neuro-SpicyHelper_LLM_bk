@@ -1,13 +1,10 @@
+import re
 import uuid
-from datetime import datetime, timedelta, time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
-import activity_tracker as act
 import db
-import meal_tracker as meal
-import medication_tracker as med
-
-SYNCED_ID_PREFIXES = ("med_", "meal_", "act_")
-_IS_SYNCED = " OR ".join(f"id LIKE '{p[:-1]}!_%' ESCAPE '!'" for p in SYNCED_ID_PREFIXES)
 
 
 def _to_event(row):
@@ -33,7 +30,7 @@ def _insert_event(conn, user_id, event):
 
 def load_events(user_id):
     """Loads calendar events, normalizing start times that lack their date."""
-    with db.transaction() as conn:
+    with db.read() as conn:
         rows = conn.execute("SELECT * FROM calendar_events WHERE user_id = ? AND deleted_at IS NULL ORDER BY position",
                             (user_id,)).fetchall()
     events = []
@@ -47,145 +44,117 @@ def load_events(user_id):
     return events
 
 
-def _extract_item_date_and_time(item, default_time_str="12:00 PM"):
-    """
-    Extracts explicit date (YYYY-MM-DD) and 24h formatted time (HH:MM:SS)
-    from a logged item dictionary. Returns None for event_date if no valid date is recorded.
-    """
-    raw_date = item.get("date_str") or item.get("date")
-    if not raw_date and item.get("timestamp"):
-        raw_date = str(item.get("timestamp")).split("T")[0]
-
-    event_date = raw_date  # Do NOT fallback to datetime.now() for historical items
-
-    raw_time = (
-        item.get("logged_at_time")
-        or item.get("time")
-        or item.get("time_str")
-        or default_time_str
-    )
-
-    clean_time_str = str(raw_time).strip()
-    parsed_time = "12:00:00"
+def _parse_time(text, default):
     for fmt in ("%I:%M %p", "%I:%M%p", "%H:%M:%S", "%H:%M"):
         try:
-            parsed_time = datetime.strptime(clean_time_str, fmt).strftime("%H:%M:%S")
-            break
+            return datetime.strptime(str(text or default).strip(), fmt).strftime("%H:%M:%S")
         except ValueError:
             continue
-
-    return event_date, parsed_time
-
-
-def _create_iso_range(e_date, e_time, duration_minutes=30):
-    """Helper to generate ISO start and end timestamps with explicit duration."""
-    start_dt = datetime.strptime(f"{e_date} {e_time}", "%Y-%m-%d %H:%M:%S")
-    end_dt = start_dt + timedelta(minutes=duration_minutes)
-    return start_dt.strftime("%Y-%m-%dT%H:%M:%S"), end_dt.strftime("%Y-%m-%dT%H:%M:%S")
+    return "12:00:00"
 
 
-def _med_event(m, today_str):
-    e_date, e_time = _extract_item_date_and_time(m, "08:00 AM")
-    if e_date != today_str:
-        return None
-    med_name = m.get("name", "Medication")
-    dosage = f" ({m.get('dosage')})" if m.get("dosage") else ""
-    stamp = m.get("timestamp") or f"{e_date}_{m.get('time', '08:00')}"
-    start_iso, end_iso = _create_iso_range(e_date, e_time, duration_minutes=15)
-    return {
-        "id": f"med_{stamp}_{med_name}".replace(" ", "_"),
-        "title": f"💊 {med_name}{dosage}",
-        "start": start_iso,
-        "end": end_iso,
-        "date": e_date,
+def _med_title(log):
+    return f"💊 {log['name']}" + (f" ({log['dosage']})" if log["dosage"] else "")
+
+
+def _activity_title(log):
+    return f"🧘 {log['name']}" + (f" ({log['duration']}m)" if log["duration"] else "")
+
+
+@dataclass(frozen=True)
+class _Kind:
+    """A kind of log that is shown on the calendar. Its events have the id `<prefix>_<log's row id>`."""
+    table: str
+    title: Callable
+    minutes: Callable
+    default_time: str
+    background: str
+    border: str
+
+
+_KINDS = {
+    "med": _Kind("medication_doses", _med_title, lambda log: 15, "08:00 AM", "#3B82F6", "#1D4ED8"),
+    "meal": _Kind("meals", lambda log: f"🍽️ {log['type']}: {log['name']}", lambda log: 30, "12:00 PM", "#10B981", "#047857"),
+    # Waking up and going to sleep take no time, but need some to be visible
+    "act": _Kind("activities", _activity_title, lambda log: log["duration"] or 15, "05:00 PM", "#8B5CF6", "#6D28D9"),
+}
+
+
+def sync_log(conn, user_id, prefix, log_id):
+    """Places a log on the calendar at the date and time it was made."""
+    kind = _KINDS[prefix]
+    log = conn.execute(f"SELECT * FROM {kind.table} WHERE user_id = ? AND id = ?", (user_id, log_id)).fetchone()
+    try:
+        start = datetime.strptime(f"{log['date']} {_parse_time(log['time'], kind.default_time)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return
+    _insert_event(conn, user_id, {
+        "id": f"{prefix}_{log_id}",
+        "title": kind.title(log),
+        "start": start.isoformat(),
+        "end": (start + timedelta(minutes=kind.minutes(log))).isoformat(),
+        "date": log["date"],
         "allDay": False,
-        "backgroundColor": "#3B82F6",
-        "borderColor": "#1D4ED8",
-    }
+        "backgroundColor": kind.background,
+        "borderColor": kind.border,
+    })
 
 
-def _meal_event(m, today_str):
-    e_date, e_time = _extract_item_date_and_time(m, "12:00 PM")
-    if e_date != today_str:
-        return None
-    m_type = m.get("type", "Meal")
-    m_name = m.get("name", "Food")
-    stamp = m.get("timestamp") or f"{e_date}_{m.get('time', '12:00')}"
-    start_iso, end_iso = _create_iso_range(e_date, e_time, duration_minutes=30)
-    return {
-        "id": f"meal_{stamp}_{m_name}".replace(" ", "_"),
-        "title": f"🍽️ {m_type}: {m_name}",
-        "start": start_iso,
-        "end": end_iso,
-        "date": e_date,
-        "allDay": False,
-        "backgroundColor": "#10B981",
-        "borderColor": "#047857",
-    }
+def remove_synced_event(conn, user_id, prefix, log_id):
+    conn.execute("UPDATE calendar_events SET deleted_at = ? WHERE user_id = ? AND id = ? AND deleted_at IS NULL",
+                 (datetime.now().isoformat(), user_id, f"{prefix}_{log_id}"))
 
 
-def _activity_event(a, today_str):
-    e_date, e_time = _extract_item_date_and_time(a, "05:00 PM")
-    if e_date != today_str:
-        return None
-    act_name = a.get("name", "Activity")
-    duration = int(a.get("duration") or 30)
-    stamp = a.get("timestamp") or f"{e_date}_{a.get('time', '17:00')}"
-    start_iso, end_iso = _create_iso_range(e_date, e_time, duration_minutes=duration)
-    return {
-        "id": f"act_{stamp}_{act_name}".replace(" ", "_"),
-        "title": f"🧘 {act_name} ({duration}m)",
-        "start": start_iso,
-        "end": end_iso,
-        "date": e_date,
-        "allDay": False,
-        "backgroundColor": "#8B5CF6",
-        "borderColor": "#6D28D9",
-    }
-
-
-def sync_daily_logs_to_calendar(user_id):
+def link_old_events(conn):
     """
-    Places today's logged Medications, Meals, and Activities on the calendar
-    at the exact date/time they were logged.
+    Before database version 3, the ids of synced events were made from the log's time and name, and
+    logs were placed on the calendar only when it was opened. Gives those events their current ids.
     """
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    with db.transaction() as conn:
-        sources = (
-            (map(dict, med.doses_on(conn, user_id, today_str)), _med_event),
-            (meal.meals_on(conn, user_id, today_str), _meal_event),
-            (act.activities_on(conn, user_id, today_str), _activity_event),
-        )
-        for items, build in sources:
-            for item in items:
-                try:
-                    event = build(item, today_str)
-                except (ValueError, TypeError):
-                    continue
-                if event:
-                    _insert_event(conn, user_id, event)
+    today = datetime.now().strftime("%Y-%m-%d")
+    for prefix, kind in _KINDS.items():
+        for log in conn.execute(f"SELECT * FROM {kind.table} WHERE date IS NOT NULL ORDER BY id").fetchall():
+            fallback_time = "12:00" if prefix == "meal" else log["time"]
+            stamp = log["timestamp"] or f"{log['date']}_{fallback_time}"
+            old_id = f"{prefix}_{stamp}_{log['name']}".replace(" ", "_")
+            conn.execute("UPDATE calendar_events SET id = ? WHERE user_id = ? AND id = ?",
+                         (f"{prefix}_{log['id']}", log["user_id"], old_id))
+            if prefix == "med" and log["undone_at"]:
+                remove_synced_event(conn, log["user_id"], prefix, log["id"])
+            elif log["date"] == today:
+                sync_log(conn, log["user_id"], prefix, log["id"])
 
 
 def clear_stale_synced_events(user_id):
-    """Removes all synced events, keeping ones the user created by hand and records of deleted ones."""
+    """Removes synced events whose log no longer exists. Others, and any edits to them, are kept."""
     with db.transaction() as conn:
-        conn.execute(f"DELETE FROM calendar_events WHERE user_id = ? AND deleted_at IS NULL AND ({_IS_SYNCED})",
-                     (user_id,))
+        for prefix, kind in _KINDS.items():
+            conn.execute(
+                f"UPDATE calendar_events SET deleted_at = ? WHERE user_id = ? AND deleted_at IS NULL "
+                f"AND id LIKE '{prefix}!_%' ESCAPE '!' AND NOT EXISTS (SELECT 1 FROM {kind.table} AS log "
+                f"WHERE log.user_id = calendar_events.user_id AND '{prefix}_' || log.id = calendar_events.id)",
+                (datetime.now().isoformat(), user_id))
 
 
-def purge_duplicate_events():
-    """Event ids are unique in the database, so there is never anything left to purge."""
-    return 0
+_EVENT_TIME = re.compile(r"\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d{1,6})?)?)?")
+
+
+def _check_times(start, end):
+    for value in (start, end):
+        if value is not None and not _EVENT_TIME.fullmatch(value):
+            raise ValueError("Event times must look like 2026-01-31 or 2026-01-31T09:00:00")
+    if end is not None and datetime.fromisoformat(end) < datetime.fromisoformat(start):
+        raise ValueError("An event can't end before it starts")
+    datetime.fromisoformat(start)
 
 
 def add_event(user_id, title, start, end, all_day):
-    date_part = str(start)[:10]
+    _check_times(start, end)
     event = {
         "id": str(uuid.uuid4()),
         "title": title,
         "start": start,
         "end": end,
-        "date": date_part,
+        "date": start[:10],
         "allDay": all_day,
         "backgroundColor": "#6366F1",
         "borderColor": "#4338CA",
@@ -202,8 +171,10 @@ def update_event(user_id, event_id, changes):
         if row is None:
             return None
         event = {**_to_event(row), **changes}
+        if "start" in changes or "end" in changes:
+            _check_times(event["start"], event["end"])
         if "start" in changes:
-            event["date"] = str(changes["start"])[:10]
+            event["date"] = changes["start"][:10]
         conn.execute("UPDATE calendar_events SET title = :title, start = :start, end = :end, date = :date, "
                      "all_day = :allDay WHERE user_id = :user_id AND id = :id", {**event, "user_id": user_id})
         return event
@@ -213,37 +184,3 @@ def delete_event(user_id, event_id):
     with db.transaction() as conn:
         return conn.execute("UPDATE calendar_events SET deleted_at = ? WHERE user_id = ? AND id = ? "
                             "AND deleted_at IS NULL", (datetime.now().isoformat(), user_id, event_id)).rowcount > 0
-
-
-def _to_local(iso_str):
-    """Parses a FullCalendar ISO string (UTC 'Z' or date-only) into a naive local datetime."""
-    s = str(iso_str).strip()
-    if "T" not in s:
-        return datetime.strptime(s[:10], "%Y-%m-%d")
-    dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    if dt.tzinfo is not None:
-        dt = dt.astimezone().replace(tzinfo=None)
-    return dt
-
-
-def parse_selection(start_str, end_str):
-    """
-    Converts a calendar click/selection into (local_date, start_time, end_time).
-    FullCalendar reports selections via toISOString() (UTC), so the raw date prefix
-    is wrong for evening slots and the clicked time must be converted back to local.
-    """
-    start_dt = _to_local(start_str)
-    try:
-        end_dt = _to_local(end_str)
-    except (ValueError, TypeError):
-        end_dt = start_dt
-
-    if end_dt <= start_dt:
-        end_dt = start_dt + timedelta(hours=1)
-
-    if end_dt.date() != start_dt.date():
-        end_time = time(23, 59)
-    else:
-        end_time = end_dt.time().replace(second=0, microsecond=0)
-
-    return start_dt.date(), start_dt.time().replace(second=0, microsecond=0), end_time

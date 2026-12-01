@@ -40,13 +40,14 @@ def test_capacity_update_and_energy(client):
 def test_medication_flow(client):
     meds = client.post("/api/medications", json={"name": "Vitamin D", "dosage": "1 tab", "time": "8:00 AM"}).json()
     assert meds[0]["taken_today"] is False
-    meds = client.post("/api/medications/0/taken").json()
+    med_id = meds[0]["id"]
+    meds = client.post(f"/api/medications/{med_id}/taken").json()
     assert meds[0]["taken_today"] is True
     # Taking a med syncs it onto today's calendar
     events = client.get("/api/calendar/events").json()
     assert any(e["id"].startswith("med_") for e in events)
-    assert client.post("/api/medications/0/reset").json()[0]["taken_today"] is False
-    assert client.post("/api/medications/5/taken").status_code == 404
+    assert client.post(f"/api/medications/{med_id}/reset").json()[0]["taken_today"] is False
+    assert client.post("/api/medications/999/taken").status_code == 404
 
 
 def test_deleted_synced_event_stays_deleted(client):
@@ -61,7 +62,7 @@ def test_manual_event_crud(client):
     ev = client.post("/api/calendar/events", json={
         "title": "Doctor", "start": "2026-11-10T09:00:00", "end": "2026-11-10T10:00:00"}).json()
     assert ev["date"] == "2026-11-10"
-    ev = client.put(f"/api/calendar/events/{ev['id']}", json={"start": "2026-11-11T09:00:00"}).json()
+    ev = client.put(f"/api/calendar/events/{ev['id']}", json={"start": "2026-11-11T09:00:00", "end": "2026-11-11T10:00:00"}).json()
     assert ev["date"] == "2026-11-11"
     assert client.delete(f"/api/calendar/events/{ev['id']}").status_code == 204
     assert client.delete(f"/api/calendar/events/{ev['id']}").status_code == 404
@@ -78,10 +79,17 @@ def test_safe_foods_crud(client):
     assert len(client.get("/api/safe-foods").json()) == 3
 
 
-def test_shopping_list_replace(client):
-    items = [{"item": "Bananas", "category": "Produce", "bought": True}]
-    assert client.put("/api/shopping", json=items).json() == items
-    assert client.get("/api/shopping").json() == items
+def test_shopping_items_change_one_at_a_time(client):
+    bananas = client.post("/api/shopping", json={"item": "Bananas", "category": "Produce"}).json()
+    milk = client.post("/api/shopping", json={"item": "Milk"}).json()
+    assert bananas == {"id": bananas["id"], "item": "Bananas", "category": "Produce", "bought": False}
+    assert client.patch(f"/api/shopping/{milk['id']}", json={"bought": True}).json()["bought"] is True
+    assert [(i["item"], i["bought"]) for i in client.get("/api/shopping").json()] == [("Bananas", False), ("Milk", True)]
+    assert [i["item"] for i in client.post("/api/shopping/clear-bought").json()] == ["Bananas"]
+    assert client.delete(f"/api/shopping/{bananas['id']}").status_code == 204
+    assert client.get("/api/shopping").json() == []
+    assert client.delete(f"/api/shopping/{bananas['id']}").status_code == 404
+    assert client.patch(f"/api/shopping/{bananas['id']}", json={"bought": True}).status_code == 404
 
 
 def test_assistant_food_mode_extracts_suggestions(client, monkeypatch):

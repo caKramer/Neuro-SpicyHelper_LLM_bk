@@ -6,6 +6,8 @@ import { User } from './models';
 interface AuthResponse {
   user: User | null;
   first_account?: boolean;
+  signup_allowed?: boolean;
+  setup_code_required?: boolean;
 }
 
 /** Who is logged in. The session itself is an HttpOnly cookie that scripts can't read. */
@@ -18,12 +20,17 @@ export class SessionService {
   readonly user = signal<User | null | undefined>(undefined);
   /** No accounts exist yet, so the next signup takes over the data already saved. */
   readonly firstAccount = signal(false);
+  readonly signupAllowed = signal(true);
+  /** The first account can only be created with the code chosen by whoever runs the app. */
+  readonly setupCodeRequired = signal(false);
   private restarting = false;
 
   check() {
     return this.http.get<AuthResponse>('/api/auth/me').pipe(
       tap((r) => {
         this.firstAccount.set(!!r.first_account);
+        this.signupAllowed.set(r.signup_allowed ?? true);
+        this.setupCodeRequired.set(!!r.setup_code_required);
         this.user.set(r.user);
       }),
     );
@@ -35,9 +42,9 @@ export class SessionService {
       .pipe(tap((r) => this.user.set(r.user)));
   }
 
-  signUp(username: string, password: string, display_name: string) {
+  signUp(username: string, password: string, display_name: string, setup_code?: string) {
     return this.http
-      .post<AuthResponse>('/api/auth/signup', { username, password, display_name })
+      .post<AuthResponse>('/api/auth/signup', { username, password, display_name, ...(setup_code ? { setup_code } : {}) })
       .pipe(tap((r) => this.user.set(r.user)));
   }
 

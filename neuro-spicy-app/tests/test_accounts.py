@@ -21,7 +21,7 @@ def test_every_data_route_requires_login(anonymous):
     routes = api_routes()
     assert len(routes) > 25
     for method, path in routes:
-        url = path.replace("{index}", "0").replace("{food_id}", "x").replace("{event_id}", "x")
+        url = path.replace("{med_id}", "0").replace("{food_id}", "x").replace("{event_id}", "x").replace("{item_id}", "1")
         assert c.request(method, url, json={}, headers={"X-Account": "1"}).status_code == 401, (method, path)
 
 
@@ -54,8 +54,8 @@ def test_accounts_cannot_see_or_change_each_others_data(sign_up, monkeypatch):
     a.post("/api/meals/water")
     a.post("/api/activities", json={"name": "Walk"})
     a.post("/api/medications", json={"name": "MedA"})
-    a.post("/api/medications/0/taken")
-    a.put("/api/shopping", json=[{"item": "Milk"}])
+    a.post("/api/medications/1/taken")
+    milk = a.post("/api/shopping", json={"item": "Milk"}).json()
     food = a.post("/api/safe-foods", json={"name": "SecretFood"}).json()
     event = a.post("/api/calendar/events", json={"title": "Private", "start": "2026-11-10", "end": "2026-11-11"}).json()
     assert len(a.get("/api/calendar/events").json()) == 4
@@ -73,9 +73,11 @@ def test_accounts_cannot_see_or_change_each_others_data(sign_up, monkeypatch):
     assert b.put(f"/api/safe-foods/{food['id']}", json={"name": "x"}).status_code == 404
     assert b.put(f"/api/calendar/events/{event['id']}", json={"title": "x"}).status_code == 404
     assert b.delete(f"/api/calendar/events/{event['id']}").status_code == 404
-    for call in (b.post("/api/medications/0/taken"), b.post("/api/medications/0/reset"), b.delete("/api/medications/0")):
+    for call in (b.post("/api/medications/1/taken"), b.post("/api/medications/1/reset"), b.delete("/api/medications/1")):
         assert call.status_code == 404
-    b.put("/api/shopping", json=[])
+    assert b.patch(f"/api/shopping/{milk['id']}", json={"bought": True}).status_code == 404
+    assert b.delete(f"/api/shopping/{milk['id']}").status_code == 404
+    b.post("/api/shopping/clear-bought")
     b.post("/api/calendar/clean-stale")
     b.delete("/api/safe-foods/food_greek_yogurt")  # an id both accounts have
     b.put("/api/safe-foods/food_apple_pb", json={"name": "changed"})
@@ -97,7 +99,8 @@ def test_tab_left_open_on_another_account_is_rejected(sign_up):
 def test_first_account_takes_over_existing_data_and_later_ones_do_not(data_dir, anonymous, sign_up):
     (data_dir / "widget_settings.json").write_text('{"user_name": "Callista"}')
     (data_dir / "shopping_list.json").write_text('[{"item": "Milk", "category": "Dairy", "bought": false}]')
-    assert anonymous().get("/api/auth/me").json() == {"user": None, "first_account": True}
+    assert anonymous().get("/api/auth/me").json() == {
+        "user": None, "first_account": True, "signup_allowed": True, "setup_code_required": False}
     a = sign_up("alice")
     assert a.get("/api/settings").json()["user_name"] == "Callista"
     assert len(a.get("/api/shopping").json()) == 1
@@ -138,6 +141,77 @@ def test_repeated_failures_are_throttled(client, anonymous, monkeypatch):
     later = time.monotonic() + accounts.FAILURE_WINDOW_SECONDS + 1
     monkeypatch.setattr(accounts.time, "monotonic", lambda: later)
     assert c.post("/api/auth/login", json=good).status_code == 200
+
+
+def test_failures_from_one_address_do_not_lock_out_another(client, anonymous):
+    attacker, owner = anonymous("10.0.0.1"), anonymous("10.0.0.2")
+    for _ in range(accounts.MAX_FAILURES + 1):
+        r = attacker.post("/api/auth/login", json={"username": "sam", "password": "nope"})
+    assert r.status_code == 429
+    assert owner.post("/api/auth/login", json={"username": "sam", "password": "correct horse"}).status_code == 200
+
+
+def test_guessing_one_account_from_many_addresses_is_throttled(client, anonymous, monkeypatch):
+    monkeypatch.setattr(accounts, "MAX_ACCOUNT_FAILURES", 3)
+    codes = [anonymous(f"10.0.0.{i}").post("/api/auth/login", json={"username": "sam", "password": "nope"}).status_code
+             for i in range(4)]
+    assert codes == [401, 401, 401, 429]
+
+
+def test_old_failures_are_forgotten(client, anonymous, monkeypatch):
+    for i in range(5):
+        anonymous().post("/api/auth/login", json={"username": f"u{i}", "password": "nope"})
+    later = time.monotonic() + accounts.FAILURE_WINDOW_SECONDS + 1
+    monkeypatch.setattr(accounts.time, "monotonic", lambda: later)
+    anonymous().post("/api/auth/login", json={"username": "one-more", "password": "nope"})
+    assert len(accounts._login_attempts.entries) <= 2
+
+
+def test_sign_ups_are_throttled(anonymous, monkeypatch):
+    monkeypatch.setattr(accounts, "MAX_SIGNUPS", 2)
+    codes = [anonymous().post("/api/auth/signup", json={"username": f"user{i}", "password": "correct horse"}).status_code
+             for i in range(3)]
+    assert codes == [201, 201, 429]
+
+
+def test_password_hashing_gives_up_when_too_busy(client, anonymous, monkeypatch):
+    monkeypatch.setattr(accounts, "HASH_WAIT_SECONDS", 0.01)
+    for _ in range(accounts.MAX_HASHES):
+        accounts._hash_slots.acquire()
+    try:
+        r = anonymous().post("/api/auth/login", json={"username": "sam", "password": "correct horse"})
+    finally:
+        accounts._hash_slots.release(accounts.MAX_HASHES)
+    assert r.status_code == 503
+
+
+def test_sign_up_can_be_turned_off(client, anonymous, monkeypatch):
+    monkeypatch.setattr(accounts, "ALLOW_SIGNUP", False)
+    assert anonymous().get("/api/auth/me").json()["signup_allowed"] is False
+    r = anonymous().post("/api/auth/signup", json={"username": "bob", "password": "correct horse"})
+    assert r.status_code == 403
+
+
+def test_setup_code_protects_the_first_account_only(anonymous, monkeypatch):
+    monkeypatch.setattr(accounts, "SETUP_CODE", "let-me-in")
+    body = {"username": "alice", "password": "correct horse"}
+    assert anonymous().get("/api/auth/me").json()["setup_code_required"] is True
+    assert anonymous().post("/api/auth/signup", json=body).status_code == 403
+    assert anonymous().post("/api/auth/signup", json={**body, "setup_code": "wrong"}).status_code == 403
+    assert anonymous().post("/api/auth/signup", json={**body, "setup_code": "let-me-in"}).status_code == 201
+    assert anonymous().get("/api/auth/me").json()["setup_code_required"] is False
+    assert anonymous().post("/api/auth/signup", json={**body, "username": "bob"}).status_code == 201
+
+
+@pytest.mark.parametrize("setting,scheme,secure", [
+    ("auto", "http", False), ("auto", "https", True), ("true", "http", True), ("false", "https", False)])
+def test_secure_cookie_setting(anonymous, monkeypatch, setting, scheme, secure):
+    monkeypatch.setattr(api, "COOKIE_SECURE", setting)
+    c = anonymous()
+    c.base_url = f"{scheme}://testserver"
+    r = c.post("/api/auth/signup", json={"username": "sam", "password": "correct horse"})
+    assert ("secure" in r.headers["set-cookie"].lower()) is secure
+    assert ("secure" in c.post("/api/auth/logout").headers["set-cookie"].lower()) is secure
 
 
 def test_secrets_are_not_stored_in_the_clear(client, data_dir, rows):

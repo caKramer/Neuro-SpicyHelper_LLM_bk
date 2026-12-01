@@ -7,9 +7,9 @@ import db
 
 def test_every_dose_is_kept(client, rows):
     client.post("/api/medications", json={"name": "Vitamin D"})
-    client.post("/api/medications/0/taken")
-    client.post("/api/medications/0/reset")
-    meds = client.post("/api/medications/0/taken").json()
+    client.post("/api/medications/1/taken")
+    client.post("/api/medications/1/reset")
+    meds = client.post("/api/medications/1/taken").json()
     assert meds[0]["taken_today"] is True
     doses = rows("SELECT * FROM medication_doses ORDER BY id")
     assert len(doses) == 2
@@ -18,20 +18,20 @@ def test_every_dose_is_kept(client, rows):
 
 def test_dose_from_a_previous_day_is_not_taken_today_but_is_kept(client, rows):
     client.post("/api/medications", json={"name": "Vitamin D"})
-    client.post("/api/medications/0/taken")
+    client.post("/api/medications/1/taken")
     with db.transaction() as conn:
         conn.execute("UPDATE medication_doses SET date='2020-01-01', timestamp='2020-01-01T08:00:00'")
     assert client.get("/api/medications").json()[0]["taken_today"] is False
-    client.post("/api/medications/0/taken")
+    client.post("/api/medications/1/taken")
     assert len(rows("SELECT * FROM medication_doses WHERE undone_at IS NULL")) == 2
 
 
-def test_deleting_a_medication_keeps_its_doses_and_shifts_indexes(client, rows):
+def test_deleting_a_medication_keeps_its_doses(client, rows):
     client.post("/api/medications", json={"name": "A"})
     client.post("/api/medications", json={"name": "B"})
-    client.post("/api/medications/0/taken")
-    meds = client.delete("/api/medications/0").json()
-    assert [(m["index"], m["name"]) for m in meds] == [(0, "B")]
+    client.post("/api/medications/1/taken")
+    meds = client.delete("/api/medications/1").json()
+    assert [(m["id"], m["name"]) for m in meds] == [(2, "B")]
     assert len(rows("SELECT * FROM medication_doses")) == 1
     # A dose that was really taken still reaches the calendar
     assert any("A" in e["title"] for e in client.get("/api/calendar/events").json())
@@ -80,15 +80,15 @@ def test_assistant_exchanges_and_failures_are_saved(client, rows, monkeypatch):
 
 
 def test_shopping_history_survives_list_changes(client, rows):
-    milk = {"item": "Milk", "category": "Dairy", "bought": False}
-    client.put("/api/shopping", json=[milk, milk])  # duplicates are allowed
-    client.put("/api/shopping", json=[{**milk, "bought": True}, milk])
-    assert [i["bought"] for i in client.get("/api/shopping").json()] == [True, False]
-    client.put("/api/shopping", json=[milk])
-    assert client.get("/api/shopping").json() == [milk]
+    first = client.post("/api/shopping", json={"item": "Milk", "category": "Dairy"}).json()
+    client.post("/api/shopping", json={"item": "Milk", "category": "Dairy"})  # duplicates are allowed
+    client.patch(f"/api/shopping/{first['id']}", json={"bought": True})
+    bought_at = rows("SELECT bought_at FROM shopping_items WHERE id = ?", first["id"])[0]["bought_at"]
+    client.patch(f"/api/shopping/{first['id']}", json={"bought": True})  # unchanged, so the time stays
+    client.post("/api/shopping/clear-bought")
     items = rows("SELECT * FROM shopping_items ORDER BY id")
-    assert len(items) == 2
-    assert sum(1 for i in items if i["bought_at"] and i["removed_at"]) == 1
+    assert bought_at and items[0]["bought_at"] == bought_at and items[0]["removed_at"]
+    assert items[0]["added_at"] and not items[1]["removed_at"]
 
 
 def test_deleted_foods_and_events_are_kept_in_the_database(client, rows):

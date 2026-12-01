@@ -21,3 +21,6 @@ neuro-spicy-app/shopping_list.json
 neuro-spicy-app/widget_settings.json
 neuro-spicy-app/calendar_dismissed_syncs.json
 json-backup/
+legacy-data/*
+!legacy-data/.gitkeep
+.idea/

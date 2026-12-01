@@ -49,6 +49,13 @@ const MIN_PASSWORD = 8;
                    autocomplete="new-password" maxlength="128" required />
           </label>
         }
+        @if (signup() && session.setupCodeRequired()) {
+          <label>
+            Setup code
+            <input name="setup_code" [(ngModel)]="setupCode" autocomplete="off" maxlength="200" required />
+            <small>Set by whoever runs the app. Only the first account needs it.</small>
+          </label>
+        }
         <label class="check">
           <input name="show" type="checkbox" [ngModel]="showPassword()" (ngModelChange)="showPassword.set($event)" />
           Show password
@@ -60,12 +67,14 @@ const MIN_PASSWORD = 8;
         <button type="submit" class="btn primary" [disabled]="busy()">{{ buttonLabel() }}</button>
       </form>
 
-      <p class="switch">
-        {{ signup() ? 'Already have an account?' : 'New here?' }}
-        <button type="button" class="link" [disabled]="busy()" (click)="toggle()">
-          {{ signup() ? 'Log in' : 'Create an account' }}
-        </button>
-      </p>
+      @if (session.signupAllowed()) {
+        <p class="switch">
+          {{ signup() ? 'Already have an account?' : 'New here?' }}
+          <button type="button" class="link" [disabled]="busy()" (click)="toggle()">
+            {{ signup() ? 'Log in' : 'Create an account' }}
+          </button>
+        </p>
+      }
     </section>
   `,
   styles: `
@@ -138,7 +147,7 @@ const MIN_PASSWORD = 8;
 export class AuthPage {
   protected session = inject(SessionService);
 
-  protected mode = signal<Mode>(this.session.firstAccount() ? 'signup' : 'login');
+  protected mode = signal<Mode>(this.session.firstAccount() && this.session.signupAllowed() ? 'signup' : 'login');
   protected signup = computed(() => this.mode() === 'signup');
   protected busy = signal(false);
   protected error = signal('');
@@ -152,6 +161,7 @@ export class AuthPage {
   protected displayName = '';
   protected password = '';
   protected confirm = '';
+  protected setupCode = '';
 
   toggle() {
     this.mode.set(this.signup() ? 'login' : 'signup');
@@ -167,7 +177,7 @@ export class AuthPage {
     this.busy.set(true);
     const username = this.username.trim();
     const request = this.signup()
-      ? this.session.signUp(username, this.password, this.displayName.trim())
+      ? this.session.signUp(username, this.password, this.displayName.trim(), this.setupCode.trim())
       : this.session.logIn(username, this.password);
     request.subscribe({
       error: (err) => {

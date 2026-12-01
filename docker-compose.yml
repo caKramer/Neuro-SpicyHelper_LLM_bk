@@ -3,7 +3,7 @@ services:
     build: ./neuro-spicy-app
     restart: unless-stopped
     ports:
-      # Localhost only: the app has no login and holds health data.
+      # Localhost only: the app holds health data and has no HTTPS of its own.
       - "127.0.0.1:${PORT:-8000}:8000"
     environment:
       # Decides when "today" starts; containers otherwise run in UTC.
@@ -11,13 +11,20 @@ services:
       # Ollama runs on the host, where it can use the GPU.
       OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2-3b-ft}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-5m}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
+      # Before making the app reachable from other machines, see "Accounts" in README.md.
+      ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
+      SETUP_CODE: ${SETUP_CODE:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
       NEURO_SPICY_IMPORT_DIR: /import
     extra_hosts:
       - "host.docker.internal:host-gateway" # needed on Linux
     volumes:
       - data:/data
       # JSON files from before the database, read once when the database is first created.
-      - ./neuro-spicy-app:/import:ro
+      - ${LEGACY_DATA_DIR:-./legacy-data}:/import:ro
 
 volumes:
   data:

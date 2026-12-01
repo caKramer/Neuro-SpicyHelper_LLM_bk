@@ -16,19 +16,24 @@ export class StoreService {
   private toast = inject(ToastService);
 
   readonly settings = signal<Settings | null>(null);
+  readonly settingsFailed = signal(false);
   readonly capacity = signal<Capacity | null>(null);
   readonly meals = signal<Meal[]>([]);
   readonly activities = signal<Activity[]>([]);
   readonly events = signal<CalendarEvent[]>([]);
 
   loadAll() {
-    this.run(this.api.getSettings(), (s) => this.settings.set(s));
+    this.loadSettings();
     this.refreshCapacity();
     this.refreshMeals();
     this.refreshActivities();
     this.refreshEvents();
   }
 
+  loadSettings() {
+    this.settingsFailed.set(false);
+    this.run(this.api.getSettings(), (s) => this.settings.set(s), () => this.settingsFailed.set(true));
+  }
   refreshCapacity() {
     this.run(this.api.getCapacity(), (c) => this.capacity.set(c));
   }
@@ -55,8 +60,14 @@ export class StoreService {
   }
 
   /** Subscribes with a shared error toast so every call reports failures the same way. */
-  run<T>(obs: Observable<T>, next: (value: T) => void = () => {}) {
-    obs.subscribe({ next, error: (err) => this.toast.error(describeError(err)) });
+  run<T>(obs: Observable<T>, next: (value: T) => void = () => {}, failed: () => void = () => {}) {
+    obs.subscribe({
+      next,
+      error: (err) => {
+        this.toast.error(describeError(err));
+        failed();
+      },
+    });
   }
 }
 
