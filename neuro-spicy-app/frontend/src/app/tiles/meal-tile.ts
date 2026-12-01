@@ -17,7 +17,7 @@ import { ToastService } from '../core/toast.service';
     <form class="tile-form" (ngSubmit)="logMeal()">
       <label>
         Meal / Food Item
-        <input name="name" [(ngModel)]="name" placeholder="e.g. Oatmeal with berries" required />
+        <input name="name" [(ngModel)]="name" maxlength="200" placeholder="e.g. Oatmeal with berries" required />
       </label>
       <label>
         Meal Type

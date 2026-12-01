@@ -45,11 +45,11 @@ def test_imports_legacy_files_once_and_leaves_them_alone(data_dir, sign_up):
     meds = client.get("/api/medications").json()
     assert [(m["name"], m["taken"], m["taken_today"]) for m in meds] == [("A", True, True), ("B", True, False), ("C", False, False)]
     assert meds[0]["logged_at_time"] == "8:04 PM"
-    assert client.get("/api/shopping").json() == files["shopping_list.json"]
+    assert [{k: i[k] for k in ("item", "category", "bought")} for i in client.get("/api/shopping").json()] == files["shopping_list.json"]
     assert [f["name"] for f in client.get("/api/safe-foods").json()] == ["Rice"]
     ids = [e["id"] for e in client.get("/api/calendar/events").json()]
     # Imported event isn't duplicated, dismissed one stays gone, undatable one is hidden
-    assert sorted(ids) == sorted([f"meal_{TODAY}T09:00:00_Tea", f"med_{TODAY}T20:04:04.0_A"])
+    assert sorted(ids) == ["meal_1", "med_1"]
 
     assert {n: (data_dir / n).read_bytes() for n in files} == before
     db._ready.clear()  # simulate a restart
@@ -78,3 +78,10 @@ def test_corrupt_file_stops_the_import_without_a_partial_database(data_dir, rows
 
 def test_empty_directory_seeds_default_foods(rows):
     assert len(rows("SELECT * FROM safe_foods")) == 3
+
+
+def test_duplicate_food_ids_are_imported_under_new_ids(data_dir, rows):
+    write(data_dir, "safe_foods.json", [{"id": "1", "name": "Rice"}, {"id": "1", "name": "Soup"}])
+    foods = rows("SELECT id, name FROM safe_foods ORDER BY position")
+    assert [f["name"] for f in foods] == ["Rice", "Soup"]
+    assert foods[0]["id"] == "1" != foods[1]["id"]

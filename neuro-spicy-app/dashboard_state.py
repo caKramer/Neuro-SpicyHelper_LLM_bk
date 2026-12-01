@@ -1,5 +1,6 @@
 """User settings (name, tile colors, grid layout) and today's capacity counters."""
 import json
+import re
 from datetime import datetime
 
 import db
@@ -20,6 +21,8 @@ DEFAULT_COLORS = {
     "activity": {"bg": "#3eb0e6", "text": "#0c3359"},
     "foods": {"bg": "#41efe7", "text": "#042c31"},
 }
+
+COLOR_PATTERN = r"^#[0-9a-fA-F]{6}$"
 
 MAX_SPOONS = 12
 MAX_WATER = 16
@@ -57,7 +60,8 @@ def _read_settings(conn, user_id):
     colors = {k: dict(v) for k, v in DEFAULT_COLORS.items()}
     for tile, pair in (data.get("colors") or {}).items():
         if tile in colors and isinstance(pair, dict):
-            colors[tile].update({k: str(v) for k, v in pair.items() if k in ("bg", "text")})
+            colors[tile].update({k: v for k, v in pair.items()
+                                 if k in ("bg", "text") and re.match(COLOR_PATTERN, str(v))})
     return {
         "user_name": str(data.get("user_name", "")),
         "colors": colors,
@@ -66,7 +70,7 @@ def _read_settings(conn, user_id):
 
 
 def load_settings(user_id):
-    with db.transaction() as conn:
+    with db.read() as conn:
         return _read_settings(conn, user_id)
 
 

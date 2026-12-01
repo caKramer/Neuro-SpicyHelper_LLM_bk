@@ -30,6 +30,9 @@
     } @else {
       <app-settings />
     }
+  } @else if (store.settingsFailed()) {
+    <p class="empty">Your dashboard could not be loaded.</p>
+    <button type="button" class="btn primary" (click)="store.loadAll()">Try again</button>
   } @else {
     <p class="empty">Loading your dashboard…</p>
   }

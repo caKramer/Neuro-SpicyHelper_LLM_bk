@@ -26,8 +26,10 @@ describe('App', () => {
     fixture.detectChanges();
   }
 
-  async function start(user: { id: number; username: string } | null, first_account = false) {
-    http.expectOne('/api/auth/me').flush({ user, first_account });
+  async function start(user: { id: number; username: string } | null, first_account = false, extra = {}) {
+    http
+      .expectOne('/api/auth/me')
+      .flush({ user, first_account, signup_allowed: true, setup_code_required: false, ...extra });
     await settle();
   }
 
@@ -114,5 +116,33 @@ describe('App', () => {
     await settle();
     expect(restart).toHaveBeenCalled();
     expect(page.querySelector('.toast')).toBeNull();
+  });
+
+  it('asks for the setup code when the first account needs one', async () => {
+    await start(null, true, { setup_code_required: true });
+    await type('username', 'sam');
+    await type('password', 'correct horse');
+    await type('confirm', 'correct horse');
+    await type('setup_code', 'let-me-in');
+    await submit();
+    expect(http.expectOne('/api/auth/signup').request.body.setup_code).toBe('let-me-in');
+  });
+
+  it('offers only logging in when signing up is turned off', async () => {
+    await start(null, true, { signup_allowed: false });
+    expect(page.querySelector('h1')?.textContent).toContain('Welcome back');
+    expect(page.textContent).not.toContain('Create an account');
+  });
+
+  it('offers another try when the settings cannot be loaded', async () => {
+    await start({ id: 1, username: 'sam' });
+    http.expectOne('/api/settings').flush(null, { status: 500, statusText: 'x' });
+    await settle();
+    const retry = [...page.querySelectorAll('button')].find((b) => b.textContent!.includes('Try again'))!;
+    expect(retry).toBeTruthy();
+    retry.click();
+    http.expectOne('/api/settings').flush({ user_name: 'Sam', colors: {}, layout: [] });
+    await settle();
+    expect(page.querySelector('h1')?.textContent).toContain("Sam's Daily Dashboard");
   });
 });

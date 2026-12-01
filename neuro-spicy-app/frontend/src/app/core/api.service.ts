@@ -68,21 +68,30 @@ export class ApiService {
   addMedication(m: { name: string; dosage: string; time: string }) {
     return this.http.post<Medication[]>(`${this.base}/medications`, m);
   }
-  takeMedication(index: number) {
-    return this.http.post<Medication[]>(`${this.base}/medications/${index}/taken`, {});
+  takeMedication(id: number) {
+    return this.http.post<Medication[]>(`${this.base}/medications/${id}/taken`, {});
   }
-  resetMedication(index: number) {
-    return this.http.post<Medication[]>(`${this.base}/medications/${index}/reset`, {});
+  resetMedication(id: number) {
+    return this.http.post<Medication[]>(`${this.base}/medications/${id}/reset`, {});
   }
-  deleteMedication(index: number) {
-    return this.http.delete<Medication[]>(`${this.base}/medications/${index}`);
+  deleteMedication(id: number) {
+    return this.http.delete<Medication[]>(`${this.base}/medications/${id}`);
   }
 
   getShopping() {
     return this.http.get<ShoppingItem[]>(`${this.base}/shopping`);
   }
-  saveShopping(items: ShoppingItem[]) {
-    return this.http.put<ShoppingItem[]>(`${this.base}/shopping`, items);
+  addShoppingItem(i: { item: string; category: string }) {
+    return this.http.post<ShoppingItem>(`${this.base}/shopping`, i);
+  }
+  setShoppingItemBought(id: number, bought: boolean) {
+    return this.http.patch<ShoppingItem>(`${this.base}/shopping/${id}`, { bought });
+  }
+  deleteShoppingItem(id: number) {
+    return this.http.delete<void>(`${this.base}/shopping/${id}`);
+  }
+  clearBoughtShopping() {
+    return this.http.post<ShoppingItem[]>(`${this.base}/shopping/clear-bought`, {});
   }
 
   getSafeFoods() {
@@ -112,9 +121,6 @@ export class ApiService {
   }
   cleanStaleEvents() {
     return this.http.post<CalendarEvent[]>(`${this.base}/calendar/clean-stale`, {});
-  }
-  purgeDuplicateEvents() {
-    return this.http.post<{ removed: number }>(`${this.base}/calendar/purge-duplicates`, {});
   }
 
   askAssistant(req: AssistantRequest) {

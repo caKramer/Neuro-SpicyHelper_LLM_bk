@@ -7,20 +7,9 @@ import classicTheme from '@fullcalendar/angular/themes/classic';
 import timeGridPlugin from '@fullcalendar/angular/timegrid';
 import { ApiService } from '../core/api.service';
 import { Modal } from '../core/modal';
-import { toLocalDate, toLocalIso } from '../core/models';
+import { draftOf, draftTimes, EventDraft, movedTimes, newDraft } from '../core/event-draft';
 import { StoreService } from '../core/store.service';
 import { ToastService } from '../core/toast.service';
-
-interface EventDraft {
-  id: string | null; // null = new event
-  title: string;
-  date: string; // YYYY-MM-DD
-  startTime: string; // HH:MM
-  endTime: string;
-  allDay: boolean;
-}
-
-const hhmm = (d: Date) => toLocalIso(d).slice(11, 16);
 
 @Component({
   selector: 'app-calendar-tile',
@@ -30,7 +19,7 @@ const hhmm = (d: Date) => toLocalIso(d).slice(11, 16);
       <h3>📅 Schedule & Calendar</h3>
       <div class="actions">
         <button type="button" class="btn secondary" (click)="cleanStale()">🧹 Clean Stale Syncs</button>
-        <button type="button" class="btn secondary" (click)="syncToday()">🔄 Sync Today's Logs</button>
+        <button type="button" class="btn secondary" (click)="refresh()">🔄 Refresh</button>
       </div>
     </div>
     <div class="calendar-wrap">
@@ -43,13 +32,17 @@ const hhmm = (d: Date) => toLocalIso(d).slice(11, 16);
         <form class="tile-form" (ngSubmit)="save(d)">
           <label class="span-2">
             Event name
-            <input name="title" [(ngModel)]="d.title" placeholder="e.g. Take Morning Vitamin, Doctor Visit" required />
+            <input name="title" [(ngModel)]="d.title" maxlength="200" placeholder="e.g. Take Morning Vitamin, Doctor Visit" required />
           </label>
           <label>
-            Date
-            <input name="date" type="date" [(ngModel)]="d.date" required />
+            Start date
+            <input name="date" type="date" [(ngModel)]="d.date" (ngModelChange)="startMoved(d)" required />
           </label>
-          <label class="checkbox">
+          <label>
+            End date
+            <input name="endDate" type="date" [min]="d.date" [(ngModel)]="d.endDate" required />
+          </label>
+          <label class="checkbox span-2">
             <input name="allDay" type="checkbox" [(ngModel)]="d.allDay" /> All day event
           </label>
           @if (!d.allDay) {
@@ -108,8 +101,8 @@ export class CalendarTile {
     allDaySlot: true,
     nowIndicator: true,
     slotDuration: '00:30:00',
-    slotMinTime: '06:00:00',
-    slotMaxTime: '23:00:00',
+    slotMinTime: '00:00:00',
+    slotMaxTime: '24:00:00',
     scrollTime: '07:00:00',
     eventTimeFormat: { hour: 'numeric', minute: '2-digit', meridiem: 'short' },
     select: (info: DateSelectInfo) => this.openNew(info.start, info.end, info.allDay),
@@ -120,38 +113,23 @@ export class CalendarTile {
   };
 
   private openNew(start: Date, end: Date | null, allDay: boolean) {
-    let endDate = end && end > start ? end : new Date(start.getTime() + 60 * 60 * 1000);
-    // Keep the event on the clicked day (late-evening clicks would otherwise wrap past midnight).
-    const endTime = toLocalDate(endDate) !== toLocalDate(start) ? '23:59' : hhmm(endDate);
-    this.draft.set({ id: null, title: '', date: toLocalDate(start), startTime: hhmm(start), endTime, allDay });
+    this.draft.set(newDraft(start, end, allDay));
   }
 
-  private openExisting(info: EventClickInfo) {
-    const ev = info.event;
-    const start = ev.start ?? new Date();
-    const end = ev.end ?? new Date(start.getTime() + 30 * 60 * 1000);
-    this.draft.set({
-      id: ev.id,
-      title: ev.title,
-      date: toLocalDate(start),
-      startTime: hhmm(start),
-      endTime: hhmm(end),
-      allDay: ev.allDay,
-    });
+  private openExisting({ event: ev }: EventClickInfo) {
+    this.draft.set(draftOf({ id: ev.id, title: ev.title, start: ev.start ?? new Date(), end: ev.end, allDay: ev.allDay }));
   }
 
   protected save(d: EventDraft) {
     const title = d.title.trim();
-    if (!title || !d.date) return;
-    const start = d.allDay ? d.date : `${d.date}T${d.startTime}:00`;
-    const end = d.allDay ? d.date : `${d.date}T${d.endTime}:00`;
-    if (!d.allDay && end <= start) {
-      this.toast.error('End time must be after the start time.');
+    if (!title) return;
+    const times = draftTimes(d);
+    if (!times) {
+      this.toast.error('The event must end after it starts.');
       return;
     }
-    const req = d.id
-      ? this.api.updateEvent(d.id, { title, start, end, allDay: d.allDay })
-      : this.api.addEvent({ title, start, end, allDay: d.allDay });
+    const changes = { title, ...times, allDay: d.allDay };
+    const req = d.id ? this.api.updateEvent(d.id, changes) : this.api.addEvent(changes);
     this.store.run(req, () => {
       this.draft.set(null);
       this.store.refreshEvents();
@@ -168,9 +146,8 @@ export class CalendarTile {
   private persistMove(info: EventChangeInfo) {
     const ev = info.event;
     if (!ev.start) return;
-    const fmt = (d: Date) => (ev.allDay ? toLocalDate(d) : toLocalIso(d));
-    const end = ev.end ?? ev.start;
-    this.api.updateEvent(ev.id, { start: fmt(ev.start), end: fmt(end), allDay: ev.allDay }).subscribe({
+    const times = movedTimes({ start: ev.start, end: ev.end, allDay: ev.allDay });
+    this.api.updateEvent(ev.id, { ...times, allDay: ev.allDay }).subscribe({
       next: () => this.store.refreshEvents(),
       error: () => {
         info.revert();
@@ -179,15 +156,20 @@ export class CalendarTile {
     });
   }
 
-  protected syncToday() {
-    this.store.refreshEvents(); // GET runs the backend sync first
-    this.toast.show("Synced today's logs to your schedule!");
+  /** Moving the start past the end takes the end along. */
+  protected startMoved(d: EventDraft) {
+    if (d.endDate < d.date) d.endDate = d.date;
+  }
+
+  protected refresh() {
+    this.store.refreshEvents();
   }
 
   protected cleanStale() {
+    if (!confirm('Remove calendar events whose meal, activity or dose no longer exists?')) return;
     this.store.run(this.api.cleanStaleEvents(), (events) => {
       this.store.events.set(events);
-      this.toast.show('Cleaned and re-indexed calendar events!');
+      this.toast.show('Removed events without a log.');
     });
   }
 }

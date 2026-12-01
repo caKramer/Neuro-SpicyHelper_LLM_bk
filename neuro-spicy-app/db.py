@@ -11,7 +11,7 @@ DATA_DIR = os.environ.get("NEURO_SPICY_DATA_DIR") or _APP_DIR
 IMPORT_DIR = os.environ.get("NEURO_SPICY_IMPORT_DIR") or DATA_DIR
 DB_FILENAME = "neuro_spicy.db"
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Timestamps are local ISO strings; `date` is the local YYYY-MM-DD they fall on. Both are NULL
 # for legacy records that never had one. Removed rows are kept and marked rather than deleted.
@@ -186,6 +186,12 @@ def _open(path):
     return conn
 
 
+def _roll_back(conn):
+    # SQLite has already rolled back after some errors; rolling back again would hide the real one
+    if conn.in_transaction:
+        conn.execute("ROLLBACK")
+
+
 def _create_schema(conn):
     """Creates the tables and returns the id of the unclaimed user."""
     for statement in SCHEMA.split(";\n"):
@@ -228,10 +234,14 @@ def _ensure_ready(path):
                     legacy_import.run(conn, _create_schema(conn), IMPORT_DIR)
                 elif version == 1:
                     _migrate_v1(conn)
+                if version < 3:
+                    import calendar_component
+
+                    calendar_component.link_old_events(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.execute("COMMIT")
             except BaseException:
-                conn.execute("ROLLBACK")
+                _roll_back(conn)
                 raise
         finally:
             conn.close()
@@ -240,6 +250,20 @@ def _ensure_ready(path):
 
 def initialize():
     _ensure_ready(os.path.join(DATA_DIR, DB_FILENAME))
+
+
+@contextmanager
+def read():
+    """Yields a read-only connection with one consistent view of the data. Doesn't wait for writers."""
+    path = os.path.join(DATA_DIR, DB_FILENAME)
+    _ensure_ready(path)
+    conn = _open(path)
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        yield conn
+    finally:
+        conn.close()
 
 
 @contextmanager
@@ -254,7 +278,7 @@ def transaction():
             yield conn
             conn.execute("COMMIT")
         except BaseException:
-            conn.execute("ROLLBACK")
+            _roll_back(conn)
             raise
     finally:
         conn.close()

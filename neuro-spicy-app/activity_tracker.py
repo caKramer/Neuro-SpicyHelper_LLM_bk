@@ -1,5 +1,6 @@
 from datetime import datetime
 
+import calendar_component as cal
 import db
 
 
@@ -21,7 +22,7 @@ def activities_on(conn, user_id, date):
 
 
 def today_activities(user_id):
-    with db.transaction() as conn:
+    with db.read() as conn:
         return activities_on(conn, user_id, datetime.now().strftime("%Y-%m-%d"))
 
 
@@ -38,9 +39,10 @@ def log_activity(user_id, name, duration=0, intensity="N/A", sensory="N/A"):
         "sensory": sensory,
     }
     with db.transaction() as conn:
-        conn.execute(
+        activity_id = conn.execute(
             "INSERT INTO activities (user_id, timestamp, date, time, name, duration, intensity, sensory) "
-            "VALUES (:user_id, :timestamp, :date, :time, :name, :duration, :intensity, :sensory)", row)
+            "VALUES (:user_id, :timestamp, :date, :time, :name, :duration, :intensity, :sensory)", row).lastrowid
+        cal.sync_log(conn, user_id, "act", activity_id)
     return _to_entry(row)
 
 

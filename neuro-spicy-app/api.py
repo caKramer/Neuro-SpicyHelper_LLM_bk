@@ -9,9 +9,10 @@ from contextlib import asynccontextmanager
 from typing import Annotated, Literal, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field, StringConstraints
 
 import accounts
 import activity_tracker as act
@@ -34,13 +35,28 @@ async def lifespan(_app):
 
 app = FastAPI(title="Neuro-Spicy Support Assistant API", lifespan=lifespan)
 
-# The Angular dev server (ng serve) runs on :4200 and proxies /api, but allow direct calls too.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:4200", "http://127.0.0.1:4200"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+Short = Annotated[str, StringConstraints(strip_whitespace=True, max_length=200)]
+Long = Annotated[str, StringConstraints(max_length=8000)]
+
+# "true" or "false", or "auto" to go by how the request arrived. Behind an HTTPS proxy, "auto" needs
+# FORWARDED_ALLOW_IPS to name the proxy.
+COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "").strip().lower() or "auto"
+if COOKIE_SECURE not in ("auto", "true", "false"):
+    raise ValueError("COOKIE_SECURE must be auto, true or false")
+
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(_request, error):
+    """Like FastAPI's own, without repeating the input: it can be a password, or not valid text."""
+    detail = [{k: v for k, v in e.items() if k in ("type", "loc", "msg")} for e in error.errors()]
+    return JSONResponse({"detail": jsonable_encoder(detail)}, status_code=422)
+
+
+@app.exception_handler(UnicodeEncodeError)
+@app.exception_handler(OverflowError)
+async def unstorable_value(_request, _error):
+    return JSONResponse({"detail": "The request contains a value that can't be stored."}, status_code=422)
 
 
 @app.middleware("http")
@@ -57,7 +73,7 @@ def _not_found(what):
 
 @app.get("/api/health")
 def health():
-    with db.transaction() as conn:
+    with db.read() as conn:
         conn.execute("SELECT 1")
     return {"status": "ok"}
 
@@ -73,6 +89,7 @@ class Login(BaseModel):
 
 class SignUp(Login):
     display_name: str = Field("", max_length=60)
+    setup_code: str = Field("", max_length=200)
 
 
 def require_user(request: Request) -> int:
@@ -97,46 +114,65 @@ def _account(action, *args):
         raise HTTPException(status_code=e.status, detail=str(e))
 
 
+def _address(request):
+    return request.client.host if request.client else ""
+
+
+def _secure_cookie(request):
+    return request.url.scheme == "https" if COOKIE_SECURE == "auto" else COOKIE_SECURE == "true"
+
+
 def _log_in_response(request, response, user):
     accounts.end_session(request.cookies.get(SESSION_COOKIE))
     response.set_cookie(SESSION_COOKIE, accounts.start_session(user["id"]), max_age=accounts.SESSION_SECONDS,
-                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+                        httponly=True, samesite="strict", secure=_secure_cookie(request))
     return {"user": user}
 
 
 @app.get("/api/auth/me")
 def me(request: Request):
     return {"user": accounts.session_user(request.cookies.get(SESSION_COOKIE)),
-            "first_account": accounts.has_unclaimed_data()}
+            "first_account": accounts.has_unclaimed_data(),
+            "signup_allowed": accounts.ALLOW_SIGNUP,
+            "setup_code_required": accounts.setup_code_required()}
 
 
 @app.post("/api/auth/signup", status_code=201)
 def sign_up(body: SignUp, request: Request, response: Response):
-    user = _account(accounts.sign_up, body.username, body.password, body.display_name)
+    user = _account(accounts.sign_up, body.username, body.password, body.display_name, body.setup_code, _address(request))
     return _log_in_response(request, response, user)
 
 
 @app.post("/api/auth/login")
 def log_in(body: Login, request: Request, response: Response):
-    return _log_in_response(request, response, _account(accounts.log_in, body.username, body.password))
+    user = _account(accounts.log_in, body.username, body.password, _address(request))
+    return _log_in_response(request, response, user)
 
 
 @app.post("/api/auth/logout", status_code=204)
 def log_out(request: Request, response: Response):
     accounts.end_session(request.cookies.get(SESSION_COOKIE))
-    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict")
+    response.delete_cookie(SESSION_COOKIE, httponly=True, samesite="strict", secure=_secure_cookie(request))
 
 
 # ---------------------------------------------------------------- settings
 class ColorPair(BaseModel):
-    bg: Optional[str] = None
-    text: Optional[str] = None
+    bg: Optional[str] = Field(None, pattern=dash.COLOR_PATTERN)
+    text: Optional[str] = Field(None, pattern=dash.COLOR_PATTERN)
+
+
+class LayoutItem(BaseModel):
+    i: Literal["calendar", "activity", "meal", "foods"]
+    x: int = Field(ge=0, le=11)
+    y: int = Field(ge=0, le=1000)
+    w: int = Field(ge=1, le=12)
+    h: int = Field(ge=1, le=1000)
 
 
 class SettingsUpdate(BaseModel):
-    user_name: Optional[str] = None
-    colors: Optional[dict[str, ColorPair]] = None
-    layout: Optional[list[dict]] = None
+    user_name: Optional[str] = Field(None, max_length=100)
+    colors: Optional[dict[Literal["calendar", "activity", "meal", "foods"], ColorPair]] = None
+    layout: Optional[list[LayoutItem]] = Field(None, max_length=10)
 
 
 @app.get("/api/settings")
@@ -193,10 +229,10 @@ def wake_sleep(user_id: UserId, body: WakeSleep):
 
 # ---------------------------------------------------------------- activities
 class ActivityIn(BaseModel):
-    name: str = Field(min_length=1)
+    name: Name
     duration: int = Field(15, ge=1, le=300)
-    intensity: str = "Gentle / Low Demand"
-    sensory: str = "Calm & Quiet"
+    intensity: Short = "Gentle / Low Demand"
+    sensory: Short = "Calm & Quiet"
 
 
 @app.get("/api/activities/today")
@@ -206,19 +242,19 @@ def get_activities(user_id: UserId):
 
 @app.post("/api/activities", status_code=201)
 def post_activity(user_id: UserId, body: ActivityIn):
-    return act.log_activity(user_id, body.name.strip(), body.duration, body.intensity, body.sensory)
+    return act.log_activity(user_id, body.name, body.duration, body.intensity, body.sensory)
 
 
 # ---------------------------------------------------------------- meals
 class MealIn(BaseModel):
-    name: str = Field(min_length=1)
-    type: str = "Meal"
+    name: Name
+    type: Short = "Meal"
     calories: int = Field(0, ge=0, le=3000)
-    effort: str = "None"
+    effort: Short = "None"
 
 
 class SuggestionLog(BaseModel):
-    name: str = Field(min_length=1)
+    name: Name
 
 
 @app.get("/api/meals/today")
@@ -228,7 +264,7 @@ def get_meals(user_id: UserId):
 
 @app.post("/api/meals", status_code=201)
 def post_meal(user_id: UserId, body: MealIn):
-    return meal.log_meal_entry(user_id, body.name.strip(), body.type, body.calories, body.effort)
+    return meal.log_meal_entry(user_id, body.name, body.type, body.calories, body.effort)
 
 
 @app.post("/api/meals/water", status_code=201)
@@ -238,19 +274,18 @@ def post_water(user_id: UserId):
 
 @app.post("/api/meals/suggestion", status_code=201)
 def post_suggestion(user_id: UserId, body: SuggestionLog):
-    name = body.name.strip()
-    return meal.log_meal_entry(user_id, name, meal.guess_meal_type(name))
+    return meal.log_meal_entry(user_id, body.name, meal.guess_meal_type(user_id, body.name))
 
 
 # ---------------------------------------------------------------- medications
 class MedicationIn(BaseModel):
-    name: str = Field(min_length=1)
-    dosage: str = ""
-    time: str = ""
+    name: Name
+    dosage: Short = ""
+    time: Short = ""
 
 
 def _meds_response(user_id):
-    return [{**m, "index": i, "taken_today": med.is_taken_today(m)} for i, m in enumerate(med.load_medications(user_id))]
+    return [{**m, "taken_today": med.is_taken_today(m)} for m in med.load_medications(user_id)]
 
 
 @app.get("/api/medications")
@@ -260,36 +295,39 @@ def get_medications(user_id: UserId):
 
 @app.post("/api/medications", status_code=201)
 def post_medication(user_id: UserId, body: MedicationIn):
-    med.add_medication(user_id, body.name.strip(), body.dosage.strip(), body.time.strip())
+    med.add_medication(user_id, body.name, body.dosage, body.time)
     return _meds_response(user_id)
 
 
-@app.post("/api/medications/{index}/taken")
-def take_medication(user_id: UserId, index: int):
-    if not med.log_medication_taken(user_id, index):
+@app.post("/api/medications/{med_id}/taken")
+def take_medication(user_id: UserId, med_id: int):
+    if not med.log_medication_taken(user_id, med_id):
         _not_found("Medication")
     return _meds_response(user_id)
 
 
-@app.post("/api/medications/{index}/reset")
-def reset_medication(user_id: UserId, index: int):
-    if not med.reset_medication(user_id, index):
+@app.post("/api/medications/{med_id}/reset")
+def reset_medication(user_id: UserId, med_id: int):
+    if not med.reset_medication(user_id, med_id):
         _not_found("Medication")
     return _meds_response(user_id)
 
 
-@app.delete("/api/medications/{index}")
-def delete_medication(user_id: UserId, index: int):
-    if not med.delete_medication(user_id, index):
+@app.delete("/api/medications/{med_id}")
+def delete_medication(user_id: UserId, med_id: int):
+    if not med.delete_medication(user_id, med_id):
         _not_found("Medication")
     return _meds_response(user_id)
 
 
 # ---------------------------------------------------------------- shopping list
-class ShoppingItem(BaseModel):
-    item: str = Field(min_length=1)
-    category: str = "Other"
-    bought: bool = False
+class ShoppingItemIn(BaseModel):
+    item: Name
+    category: Short = "Other"
+
+
+class ShoppingItemUpdate(BaseModel):
+    bought: bool
 
 
 @app.get("/api/shopping")
@@ -297,22 +335,40 @@ def get_shopping(user_id: UserId):
     return sfl.load_shopping_list(user_id)
 
 
-@app.put("/api/shopping")
-def put_shopping(user_id: UserId, items: list[ShoppingItem]):
-    data = [i.model_dump() for i in items]
-    sfl.save_shopping_list(user_id, data)
-    return data
+@app.post("/api/shopping", status_code=201)
+def post_shopping_item(user_id: UserId, body: ShoppingItemIn):
+    return sfl.add_shopping_item(user_id, body.item, body.category)
+
+
+@app.post("/api/shopping/clear-bought")
+def clear_bought(user_id: UserId):
+    sfl.clear_bought_shopping_items(user_id)
+    return sfl.load_shopping_list(user_id)
+
+
+@app.patch("/api/shopping/{item_id}")
+def patch_shopping_item(user_id: UserId, item_id: int, body: ShoppingItemUpdate):
+    item = sfl.set_shopping_item_bought(user_id, item_id, body.bought)
+    if item is None:
+        _not_found("Item")
+    return item
+
+
+@app.delete("/api/shopping/{item_id}", status_code=204)
+def delete_shopping_item(user_id: UserId, item_id: int):
+    if not sfl.remove_shopping_item(user_id, item_id):
+        _not_found("Item")
 
 
 # ---------------------------------------------------------------- favorite (safe) foods
 class FoodIn(BaseModel):
-    name: str = Field(min_length=1)
-    category: str = "Other"
-    texture: str = "Other"
-    taste: str = "Other"
-    temp: str = "Any"
-    effort: str = "Low"
-    notes: str = ""
+    name: Name
+    category: Short = "Other"
+    texture: Short = "Other"
+    taste: Short = "Other"
+    temp: Short = "Any"
+    effort: Short = "Low"
+    notes: str = Field("", max_length=2000)
 
 
 @app.get("/api/safe-foods")
@@ -341,33 +397,39 @@ def delete_safe_food(user_id: UserId, food_id: str):
 
 # ---------------------------------------------------------------- calendar
 class EventIn(BaseModel):
-    title: str = Field(min_length=1)
-    start: str
-    end: str
+    title: Name
+    start: Short
+    end: Short
     allDay: bool = False
 
 
 class EventUpdate(BaseModel):
-    title: Optional[str] = None
-    start: Optional[str] = None
-    end: Optional[str] = None
+    title: Optional[Name] = None
+    start: Optional[Short] = None
+    end: Optional[Short] = None
     allDay: Optional[bool] = None
+
+
+def _valid_event(action, *args):
+    try:
+        return action(*args)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
 
 
 @app.get("/api/calendar/events")
 def get_events(user_id: UserId):
-    cal.sync_daily_logs_to_calendar(user_id)
     return cal.load_events(user_id)
 
 
 @app.post("/api/calendar/events", status_code=201)
 def post_event(user_id: UserId, body: EventIn):
-    return cal.add_event(user_id, body.title.strip(), body.start, body.end, body.allDay)
+    return _valid_event(cal.add_event, user_id, body.title, body.start, body.end, body.allDay)
 
 
 @app.put("/api/calendar/events/{event_id}")
 def put_event(user_id: UserId, event_id: str, body: EventUpdate):
-    event = cal.update_event(user_id, event_id, body.model_dump(exclude_none=True))
+    event = _valid_event(cal.update_event, user_id, event_id, body.model_dump(exclude_none=True))
     if event is None:
         _not_found("Event")
     return event
@@ -382,24 +444,18 @@ def delete_event(user_id: UserId, event_id: str):
 @app.post("/api/calendar/clean-stale")
 def clean_stale(user_id: UserId):
     cal.clear_stale_synced_events(user_id)
-    cal.sync_daily_logs_to_calendar(user_id)
     return cal.load_events(user_id)
-
-
-@app.post("/api/calendar/purge-duplicates")
-def purge_duplicates(user_id: UserId):
-    return {"removed": cal.purge_duplicate_events()}
 
 
 # ---------------------------------------------------------------- decision assistant
 class AssistantRequest(BaseModel):
     mode: Literal["food", "task", "overwhelm", "custom"]
-    energy: str = "Medium"
-    texture: str = "Any"
-    task: str = ""
-    text: str = ""
-    system: str = ""
-    user: str = ""
+    energy: Short = "Medium"
+    texture: Short = "Any"
+    task: Long = ""
+    text: Long = ""
+    system: Long = ""
+    user: Long = ""
     temperature: float = Field(0.2, ge=0.0, le=1.0)
 
 
@@ -428,12 +484,17 @@ def run_assistant(user_id: UserId, body: AssistantRequest):
 # ---------------------------------------------------------------- Angular build
 FRONTEND_DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend", "dist", "frontend", "browser")
 
+
+def frontend(path: str):
+    if path.startswith("api/"):
+        _not_found("Endpoint")
+    if "\0" in path:
+        _not_found("Page")
+    candidate = os.path.realpath(os.path.join(FRONTEND_DIST, path))
+    if path and candidate.startswith(os.path.realpath(FRONTEND_DIST) + os.sep) and os.path.isfile(candidate):
+        return FileResponse(candidate)
+    return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
+
+
 if os.path.isdir(FRONTEND_DIST):
-    @app.get("/{path:path}", include_in_schema=False)
-    def frontend(path: str):
-        if path.startswith("api/"):
-            _not_found("Endpoint")
-        candidate = os.path.realpath(os.path.join(FRONTEND_DIST, path))
-        if path and candidate.startswith(os.path.realpath(FRONTEND_DIST) + os.sep) and os.path.isfile(candidate):
-            return FileResponse(candidate)
-        return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
+    app.get("/{path:path}", include_in_schema=False)(frontend)

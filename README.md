@@ -6,7 +6,7 @@ Model:
 Ollama llama3.2-3b-ft, imported from Hugging Face [ck-star/llama-3.2-3b-instruct-ft](https://huggingface.co/ck-star/llama-3.2-3b-instruct-ft)
 
 Full fine-tuning of llama3.2-3b-Instruct using Google Colab. Requires A100 GPU to complete full fine tuning.
-Tuned model pushed to [HuggingFace/ck-star](https://huggingface.co/ck-star/llama-3.2-3b-instruct-ft/settings)
+Tuned model pushed to [HuggingFace/ck-star](https://huggingface.co/ck-star/llama-3.2-3b-instruct-ft)
 
 Application:
 Angular web frontend (`neuro-spicy-app/frontend`) backed by a FastAPI REST API (`neuro-spicy-app/api.py`).
@@ -23,7 +23,8 @@ docker compose down            # stop; data is kept. Adding -v deletes the datab
 ```
 
 Settings, via the environment or a `.env` file next to `docker-compose.yml`: `TZ` (default `America/Chicago`; decides
-when a new day starts), `PORT`, `OLLAMA_URL` and `OLLAMA_MODEL`. On Linux, Ollama must listen on more than
+when a new day starts), `PORT`, `OLLAMA_URL`, `OLLAMA_MODEL`, `OLLAMA_KEEP_ALIVE` (default `5m`; how long the
+model stays in memory), `OLLAMA_NUM_CTX`, `LEGACY_DATA_DIR`, and those under [Accounts](#accounts). On Linux, Ollama must listen on more than
 127.0.0.1 (`OLLAMA_HOST=0.0.0.0`) for the container to reach it.
 
 ## Setup without Docker
@@ -52,6 +53,7 @@ cd frontend && npm start                  # terminal 2, then open http://localho
 ### Tests
 
 ```bash
+pip install -r requirements-dev.txt       # once, in neuro-spicy-app/
 python -m pytest tests                    # backend, in neuro-spicy-app/
 cd frontend && npx ng test --watch=false  # frontend
 ```
@@ -63,7 +65,13 @@ Set `NEURO_SPICY_DATA_DIR` to keep the database somewhere other than `neuro-spic
 
 Everyone signs up with a username and password, and only sees their own data. The first account to sign up takes over
 whatever was saved before accounts existed; later accounts start empty. Anyone who can open the app can sign up, and it
-has no HTTPS of its own, so put it behind an HTTPS proxy before making it reachable from other machines.
+has no HTTPS of its own. Before making it reachable from other machines, put it behind an HTTPS proxy and set:
+
+- `SETUP_CODE`: needed to create the first account. Without it, whoever signs up first gets any data already saved.
+- `ALLOW_SIGNUP=false`: turns off new accounts, once everyone has one.
+- `COOKIE_SECURE=true`: the login cookie is only ever sent over HTTPS.
+- `FORWARDED_ALLOW_IPS`: the address the proxy connects from, so login limits apply to each visitor instead of the proxy.
+  Only use `*` if nothing but the proxy can reach the port.
 
 There is no email reset. Whoever runs the app can set a new password, which also logs that account out everywhere:
 
@@ -82,7 +90,8 @@ kept with a timestamp; removed medications, foods, events and shopping items are
 The tables are defined in `neuro-spicy-app/db.py`.
 
 When a database is first created, the older JSON data files are imported into it. They are only read, never changed,
-and are ignored from then on. `NEURO_SPICY_IMPORT_DIR` sets where to look (default: the data directory).
+and are ignored from then on. Docker looks in `legacy-data/` (or `LEGACY_DATA_DIR`), so put them there before the first
+start; otherwise `NEURO_SPICY_IMPORT_DIR` sets where to look (default: the data directory).
 
 Back up the Docker database to `backup.db`:
 
@@ -90,37 +99,3 @@ Back up the Docker database to `backup.db`:
 docker compose exec app python -c "import sqlite3; sqlite3.connect('/data/neuro_spicy.db').execute(\"VACUUM INTO '/tmp/backup.db'\")"
 docker compose cp app:/tmp/backup.db backup.db && docker compose exec app rm /tmp/backup.db
 ```
-
-## 2 Options to run:
-
-- Pull repository and open neuro-spicy-app in PyCharm/VSCode/etc
-  - Pull hugging face model locally
-```
-# in bash - download model
-python3 -c '
-from huggingface_hub import snapshot_download
-
-snapshot_download(
-    repo_id="ck-star/llama-3.2-3b-instruct-ft",
-    token="yourTokenHere",
-    local_dir="llama-3.2-3b-instruct-ft"
-)
-'
-
-# create the Modelfile pointing directly to your downloaded model directory
-echo "FROM ~/wherever_you_have_it/llama-3.2-3b-instruct-ft" > Modelfile
-
-# register model with ollama
-ollama create llama3.2-3b-ft -f Modelfile
-
-# verify you see the model
-ollama list
-
-# test the model
-ollama run llama3.2-3b-ft
-```
-  - pip install requirements.txt
-  - build the frontend and run the app as described in [Setup without Docker](#setup-without-docker)
-- Run in Jupyter lab
-  - pull near-spicyHelper Jupyter notebook & run
-

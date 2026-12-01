@@ -1,5 +1,6 @@
 """Decision Assistant: builds prompts for each mode and runs them on the local Ollama model."""
 import json
+import logging
 import os
 import re
 from datetime import datetime
@@ -12,7 +13,10 @@ import safe_food_library as sfl
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
 MODEL_NAME = os.environ.get("OLLAMA_MODEL", "llama3.2-3b-ft")
 
-MODES = ("food", "task", "overwhelm", "custom")
+KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "5m")  # how long the model stays in memory between answers
+NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
+
+logger = logging.getLogger("uvicorn.error")
 
 DEFAULT_CUSTOM_SYSTEM = "You are an empathetic, low-demand assistant. Help the user gently."
 
@@ -24,7 +28,7 @@ class AssistantError(Exception):
 def build_prompts(user_id, mode, energy="Medium", texture="Any", task="", text="", system="", user="", temperature=0.2):
     """Returns (system_prompt, user_prompt, temperature) for an assistant mode."""
     if mode == "food":
-        foods_json = json.dumps(sfl.load_safe_foods(user_id))
+        foods_json = json.dumps([{k: v for k, v in food.items() if k != "id" and v} for food in sfl.load_safe_foods(user_id)])
         sys_p = (
             "You are a helpful peer assistant. Suggest 2 safe foods from this registry "
             f"matching energy '{energy}' and texture '{texture}': {foods_json}"
@@ -43,9 +47,14 @@ def build_prompts(user_id, mode, energy="Medium", texture="Any", task="", text="
     raise AssistantError(f"Unknown assistant mode: {mode}")
 
 
+def _plain_text(prompt):
+    """Removes Llama's control tokens, which would otherwise let text pose as another speaker."""
+    return re.sub(r"<\|[^<>|]*\|>", " ", str(prompt)).strip()
+
+
 def generate(sys_prompt, usr_prompt, temperature=0.2):
-    clean_sys = str(sys_prompt).strip()
-    clean_usr = str(usr_prompt).strip()
+    clean_sys = _plain_text(sys_prompt)
+    clean_usr = _plain_text(usr_prompt)
     if len(clean_usr) < 2:
         raise AssistantError("Please enter a valid prompt before generating.")
 
@@ -62,22 +71,36 @@ def generate(sys_prompt, usr_prompt, temperature=0.2):
         "prompt": raw_prompt,
         "raw": True,
         "stream": False,
-        "keep_alive": 0,
+        "keep_alive": KEEP_ALIVE,
         "options": {
             "temperature": float(temperature),
             "repeat_penalty": 1.18,
             "top_p": 0.9,
             "stop": ["<|eot_id|>", "<|eom_id|>", "<|start_header_id|>", "<|end_header_id|>"],
             "num_predict": 200,
+            "num_ctx": NUM_CTX,
         },
     }
     try:
         res = requests.post(f"{OLLAMA_URL}/api/generate", json=payload, timeout=60)
     except requests.RequestException as e:
-        raise AssistantError(f"Could not reach Ollama at {OLLAMA_URL}: {e}") from e
+        logger.warning("Could not reach Ollama at %s: %s", OLLAMA_URL, e)
+        raise AssistantError("Could not reach Ollama. Is it running?") from e
     if res.status_code != 200:
-        raise AssistantError(f"Ollama returned HTTP {res.status_code}: {res.text}")
-    return str(res.json().get("response", "")).strip() or "No output returned."
+        logger.warning("Ollama returned HTTP %s: %s", res.status_code, res.text)
+        if res.status_code == 404:
+            raise AssistantError("Ollama doesn't have the assistant's model. Import it with setup_model.sh.")
+        raise AssistantError(f"Ollama could not answer (HTTP {res.status_code}).")
+    try:
+        reply = res.json()
+        response, done_reason = reply.get("response", ""), reply.get("done_reason")
+    except (ValueError, AttributeError) as e:
+        logger.warning("Ollama returned an unreadable response: %s", res.text)
+        raise AssistantError("Ollama returned an unreadable response.") from e
+    response = str(response).strip()
+    if response and done_reason == "length":
+        return f"{response}…\n\n(This answer was cut short.)"
+    return response or "No output returned."
 
 
 def extract_food_suggestions(response):

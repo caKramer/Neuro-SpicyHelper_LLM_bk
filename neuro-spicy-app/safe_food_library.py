@@ -56,7 +56,7 @@ def insert_food(conn, user_id, food):
 
 
 def load_safe_foods(user_id):
-    with db.transaction() as conn:
+    with db.read() as conn:
         rows = conn.execute("SELECT * FROM safe_foods WHERE user_id = ? AND deleted_at IS NULL ORDER BY position",
                             (user_id,))
         return [{k: r[k] for k in ("id", *FOOD_FIELDS)} for r in rows]
@@ -85,46 +85,48 @@ def delete_safe_food(user_id, food_id):
                             (datetime.now().isoformat(), user_id, food_id)).rowcount > 0
 
 
-def _active_shopping_rows(conn, user_id):
-    return conn.execute("SELECT * FROM shopping_items WHERE user_id = ? AND removed_at IS NULL ORDER BY position, id",
-                        (user_id,)).fetchall()
+def _to_shopping_item(row):
+    return {"id": row["id"], "item": row["item"], "category": row["category"], "bought": bool(row["bought"])}
+
+
+def _find_shopping_item(conn, user_id, item_id):
+    return conn.execute("SELECT * FROM shopping_items WHERE user_id = ? AND id = ? AND removed_at IS NULL",
+                        (user_id, item_id)).fetchone()
 
 
 def load_shopping_list(user_id):
-    with db.transaction() as conn:
-        return [{"item": r["item"], "category": r["category"], "bought": bool(r["bought"])}
-                for r in _active_shopping_rows(conn, user_id)]
+    with db.read() as conn:
+        return [_to_shopping_item(r) for r in conn.execute(
+            "SELECT * FROM shopping_items WHERE user_id = ? AND removed_at IS NULL ORDER BY position, id", (user_id,))]
 
 
-def save_shopping_list(user_id, items):
-    """
-    Makes `items` the current list. Items already on it keep their row, so when each was added,
-    bought and removed stays on record.
-    """
-    now = datetime.now().isoformat()
+def add_shopping_item(user_id, item, category):
     with db.transaction() as conn:
-        current = _active_shopping_rows(conn, user_id)
-        matched = {}
-        # Among duplicates, prefer the row whose bought state is unchanged
-        for same_state in (True, False):
-            for position, item in enumerate(items):
-                if position in matched:
-                    continue
-                row = next((r for r in current if r["item"] == item["item"] and r["category"] == item["category"]
-                            and (not same_state or bool(r["bought"]) == item["bought"])), None)
-                if row is not None:
-                    matched[position] = row
-                    current.remove(row)
-        for position, item in enumerate(items):
-            row = matched.get(position)
-            if row is None:
-                conn.execute(
-                    "INSERT INTO shopping_items (user_id, position, item, category, bought, added_at, bought_at) "
-                    "VALUES (?,?,?,?,?,?,?)",
-                    (user_id, position, item["item"], item["category"], item["bought"], now, now if item["bought"] else None))
-                continue
-            bought_at = row["bought_at"] if bool(row["bought"]) == item["bought"] else (now if item["bought"] else None)
-            conn.execute("UPDATE shopping_items SET position = ?, bought = ?, bought_at = ? WHERE id = ?",
-                         (position, item["bought"], bought_at, row["id"]))
-        for row in current:
-            conn.execute("UPDATE shopping_items SET removed_at = ? WHERE id = ?", (now, row["id"]))
+        item_id = conn.execute(
+            "INSERT INTO shopping_items (user_id, position, item, category, bought, added_at) VALUES "
+            "(?, (SELECT COALESCE(MAX(position) + 1, 0) FROM shopping_items WHERE user_id = ?), ?, ?, 0, ?)",
+            (user_id, user_id, item, category, datetime.now().isoformat())).lastrowid
+        return _to_shopping_item(_find_shopping_item(conn, user_id, item_id))
+
+
+def set_shopping_item_bought(user_id, item_id, bought):
+    with db.transaction() as conn:
+        row = _find_shopping_item(conn, user_id, item_id)
+        if row is None:
+            return None
+        if bool(row["bought"]) != bought:
+            conn.execute("UPDATE shopping_items SET bought = ?, bought_at = ? WHERE id = ?",
+                         (bought, datetime.now().isoformat() if bought else None, item_id))
+        return _to_shopping_item(_find_shopping_item(conn, user_id, item_id))
+
+
+def remove_shopping_item(user_id, item_id):
+    with db.transaction() as conn:
+        return conn.execute("UPDATE shopping_items SET removed_at = ? WHERE user_id = ? AND id = ? AND removed_at IS NULL",
+                            (datetime.now().isoformat(), user_id, item_id)).rowcount > 0
+
+
+def clear_bought_shopping_items(user_id):
+    with db.transaction() as conn:
+        conn.execute("UPDATE shopping_items SET removed_at = ? WHERE user_id = ? AND bought = 1 AND removed_at IS NULL",
+                     (datetime.now().isoformat(), user_id))

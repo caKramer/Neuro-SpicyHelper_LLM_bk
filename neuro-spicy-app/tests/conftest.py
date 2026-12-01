@@ -24,8 +24,9 @@ def anonymous(data_dir, monkeypatch):
     from fastapi.testclient import TestClient
 
     monkeypatch.setattr(accounts, "SCRYPT_N", 2**4)  # fast
-    accounts._failures.clear()
-    return lambda: TestClient(api.app)
+    for attempts in (accounts._login_attempts, accounts._account_attempts, accounts._signups):
+        attempts.entries.clear()
+    return lambda address="testclient": TestClient(api.app, client=(address, 50000))
 
 
 @pytest.fixture

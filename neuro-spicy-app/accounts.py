@@ -24,9 +24,41 @@ SESSION_SECONDS = 30 * 24 * 3600
 # scrypt cost: about 32 MB per hash
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2**15, 8, 3
 
-MAX_FAILURES, FAILURE_WINDOW_SECONDS = 10, 300
-_failures = {}
-_failures_lock = threading.Lock()
+# Each hash is slow and memory-hungry, so only a few run at once
+MAX_HASHES, HASH_WAIT_SECONDS = 3, 10
+_hash_slots = threading.BoundedSemaphore(MAX_HASHES)
+
+# Failures are limited per address, so nobody can lock another person out, with a higher limit for
+# an account overall, so guessing can't be spread over many addresses.
+MAX_FAILURES, MAX_ACCOUNT_FAILURES, FAILURE_WINDOW_SECONDS = 10, 100, 300
+MAX_SIGNUPS, SIGNUP_WINDOW_SECONDS = 20, 3600
+
+ALLOW_SIGNUP = os.environ.get("ALLOW_SIGNUP", "true").strip().lower() not in ("false", "0", "no", "off")
+# If set, needed to create the first account, which takes over the data saved before accounts existed.
+SETUP_CODE = os.environ.get("SETUP_CODE", "")
+
+
+class _Throttle:
+    def __init__(self):
+        self.entries = {}
+        self._lock = threading.Lock()
+
+    def allow(self, key, limit, window):
+        """Counts an attempt, unless there were already `limit` of them in the last `window` seconds."""
+        now = time.monotonic()
+        with self._lock:
+            self.entries = {k: recent for k, times in self.entries.items() if (recent := [t for t in times if t > now - window])}
+            if len(self.entries.get(key, ())) >= limit:
+                return False
+            self.entries.setdefault(key, []).append(now)
+            return True
+
+    def forget(self, key):
+        with self._lock:
+            self.entries.pop(key, None)
+
+
+_login_attempts, _account_attempts, _signups = _Throttle(), _Throttle(), _Throttle()
 
 
 class AccountError(Exception):
@@ -36,7 +68,12 @@ class AccountError(Exception):
 
 
 def _scrypt(password, salt, n, r, p):
-    return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=256 * n * r, dklen=32)
+    if not _hash_slots.acquire(timeout=HASH_WAIT_SECONDS):
+        raise AccountError("The app is busy. Please try again in a moment.", 503)
+    try:
+        return hashlib.scrypt(password.encode(), salt=salt, n=n, r=r, p=p, maxmem=256 * n * r, dklen=32)
+    finally:
+        _hash_slots.release()
 
 
 def hash_password(password):
@@ -62,15 +99,26 @@ def _unclaimed_id(conn):
 
 
 def has_unclaimed_data():
-    with db.transaction() as conn:
+    with db.read() as conn:
         return _unclaimed_id(conn) is not None
 
 
-def sign_up(username, password, display_name=""):
+def setup_code_required():
+    return bool(SETUP_CODE) and has_unclaimed_data()
+
+
+def sign_up(username, password, display_name="", setup_code="", address=""):
+    if not ALLOW_SIGNUP:
+        raise AccountError("New accounts are turned off.", 403)
     username = username.strip()
     if not USERNAME_PATTERN.fullmatch(username):
         raise AccountError("Username must be 3 to 32 letters, numbers, dots, dashes or underscores.")
     _validate_password(password)
+    if not _signups.allow(address, MAX_SIGNUPS, SIGNUP_WINDOW_SECONDS):
+        raise AccountError("Too many new accounts. Please try again later.", 429)
+    # Data that has been claimed never becomes unclaimed again, so this can't change before it's used
+    if setup_code_required() and not hmac.compare_digest(setup_code.encode(), SETUP_CODE.encode()):
+        raise AccountError("The setup code is wrong.", 403)
     password_hash = hash_password(password)
     now = datetime.now().isoformat()
     with db.transaction() as conn:
@@ -91,31 +139,20 @@ def sign_up(username, password, display_name=""):
     return {"id": user_id, "username": username}
 
 
-def _recent_failures(key):
-    cutoff = time.monotonic() - FAILURE_WINDOW_SECONDS
-    recent = [t for t in _failures.get(key, ()) if t > cutoff]
-    if recent:
-        _failures[key] = recent
-    else:
-        _failures.pop(key, None)
-    return recent
-
-
-def log_in(username, password):
+def log_in(username, password, address=""):
     key = username.strip().lower()[:64]
-    with _failures_lock:
-        if len(_recent_failures(key)) >= MAX_FAILURES:
-            raise AccountError("Too many attempts. Please wait a few minutes and try again.", 429)
-        # Counted before the slow password check, so parallel guesses can't slip past the limit
-        _failures.setdefault(key, []).append(time.monotonic())
-    with db.transaction() as conn:
+    # Counted before the slow password check, so parallel guesses can't slip past the limit
+    if not (_login_attempts.allow((key, address), MAX_FAILURES, FAILURE_WINDOW_SECONDS)
+            and _account_attempts.allow(key, MAX_ACCOUNT_FAILURES, FAILURE_WINDOW_SECONDS)):
+        raise AccountError("Too many attempts. Please wait a few minutes and try again.", 429)
+    with db.read() as conn:
         row = conn.execute("SELECT * FROM users WHERE username = ?", (key,)).fetchone()
     if row is None:
         hash_password(password[:MAX_PASSWORD])  # take as long as a real check, so usernames can't be probed by timing
     if row is None or len(password) > MAX_PASSWORD or not check_password(password, row["password_hash"]):
         raise AccountError("Wrong username or password.", 401)
-    with _failures_lock:
-        _failures.pop(key, None)
+    _login_attempts.forget((key, address))
+    _account_attempts.forget(key)
     return {"id": row["id"], "username": row["username"]}
 
 
@@ -137,7 +174,7 @@ def start_session(user_id):
 def session_user(token):
     if not token:
         return None
-    with db.transaction() as conn:
+    with db.read() as conn:
         row = conn.execute(
             "SELECT users.id, users.username FROM sessions JOIN users ON users.id = sessions.user_id "
             "WHERE token_hash = ? AND expires_at > ?", (_token_hash(token), int(time.time()))).fetchone()

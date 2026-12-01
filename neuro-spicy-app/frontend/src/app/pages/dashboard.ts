@@ -1,4 +1,4 @@
-import { Component, computed, inject, signal } from '@angular/core';
+import { Component, computed, DestroyRef, inject, signal } from '@angular/core';
 import { Gridster, GridsterConfig, GridsterItem, GridsterItemConfig } from 'angular-gridster2';
 import { ApiService } from '../core/api.service';
 import { Modal } from '../core/modal';
@@ -40,7 +40,7 @@ const TILE_LABELS: Record<TileId, string> = {
         </article>
         <article class="metric">
           <h3>🥛 Hydration Log</h3>
-          <p class="value">{{ cap.water_count }} <span>/ 12 cups</span></p>
+          <p class="value">{{ cap.water_count }} <span>/ {{ cap.max_water }} cups</span></p>
           <p class="desc">Have you had anything to drink today?</p>
           <input type="range" min="0" [max]="cap.max_water" [value]="cap.water_count"
                  aria-label="Adjust cups of water" (change)="setWater($event)" />
@@ -150,14 +150,25 @@ export class Dashboard {
     this.store.run(this.api.updateCapacity({ water_count: value }), (c) => this.store.capacity.set(c));
   }
 
+  constructor() {
+    // Save now rather than later, when it could undo a layout reset made on the settings page
+    inject(DestroyRef).onDestroy(() => {
+      if (this.saveTimer !== undefined) this.saveLayout();
+    });
+  }
+
   private queueLayoutSave() {
     clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => {
-      const layout: LayoutItem[] = this.tiles().map((t) => ({ i: t.id, x: t.x, y: t.y, w: t.cols, h: t.rows }));
-      // Patch the stored settings in place rather than via set(): the grid already shows this
-      // layout, and notifying would rebuild every tile. The patch keeps it when switching tabs.
-      this.store.settings()!.layout = layout;
-      this.store.run(this.api.updateSettings({ layout }));
-    }, 400);
+    this.saveTimer = setTimeout(() => this.saveLayout(), 400);
+  }
+
+  private saveLayout() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
+    const layout: LayoutItem[] = this.tiles().map((t) => ({ i: t.id, x: t.x, y: t.y, w: t.cols, h: t.rows }));
+    // Patch the stored settings in place rather than via set(): the grid already shows this
+    // layout, and notifying would rebuild every tile. The patch keeps it when switching tabs.
+    this.store.settings()!.layout = layout;
+    this.store.run(this.api.updateSettings({ layout }));
   }
 }

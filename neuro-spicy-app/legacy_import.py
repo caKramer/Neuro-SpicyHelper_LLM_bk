@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 
 import db
-from safe_food_library import DEFAULT_SAFE_FOODS, clean_food, insert_food
+from safe_food_library import DEFAULT_SAFE_FOODS, clean_food, insert_food, new_food_id
 
 
 def _read(directory, filename, expected):
@@ -104,9 +104,14 @@ def run(conn, user_id, directory):
     _import_calendar(conn, user_id, directory)
 
     foods = _read(directory, "safe_foods.json", list)
+    food_ids = set()
     for food in DEFAULT_SAFE_FOODS if foods is None else foods:
         if isinstance(food, dict):
-            insert_food(conn, user_id, clean_food(food))
+            food = clean_food(food)
+            if food["id"] in food_ids:
+                food["id"] = new_food_id()
+            food_ids.add(food["id"])
+            insert_food(conn, user_id, food)
 
     for position, i in enumerate(_records(directory, "shopping_list.json")):
         conn.execute("INSERT INTO shopping_items (user_id, position, item, category, bought) VALUES (?,?,?,?,?)",

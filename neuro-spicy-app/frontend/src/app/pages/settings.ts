@@ -21,7 +21,7 @@ const TILES: { id: TileId; label: string }[] = [
       <form class="inline" (ngSubmit)="saveName()">
         <label>
           Your name
-          <input name="user_name" [(ngModel)]="name" placeholder="e.g. Callista" />
+          <input name="user_name" [(ngModel)]="name" maxlength="100" placeholder="e.g. Callista" />
         </label>
         <button type="submit" class="btn primary">Save Name</button>
       </form>
@@ -43,11 +43,9 @@ const TILES: { id: TileId; label: string }[] = [
     </section>
 
     <section class="card">
-      <h2>⚙️ Data Management</h2>
-      <p class="hint">Manage dashboard layout and calendar data.</p>
+      <h2>⚙️ Dashboard Layout</h2>
       <div class="actions">
         <button type="button" class="btn secondary" (click)="resetLayout()">Reset Dashboard Layout to Default (2×2 Grid)</button>
-        <button type="button" class="btn secondary" (click)="purge()">🧹 Purge Duplicate Calendar Sync Events</button>
       </div>
     </section>
   `,
@@ -143,13 +141,6 @@ export class SettingsPage implements OnInit {
     this.store.run(this.api.resetLayout(), (s) => {
       this.store.settings.set(s);
       this.toast.show('Layout reset to the default 2×2 grid.');
-    });
-  }
-
-  purge() {
-    this.store.run(this.api.purgeDuplicateEvents(), ({ removed }) => {
-      this.store.refreshEvents();
-      this.toast.show(removed ? `Removed ${removed} duplicate event(s).` : 'Calendar is already clean!');
     });
   }
 }

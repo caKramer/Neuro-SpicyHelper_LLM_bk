@@ -55,7 +55,7 @@ export interface Meal {
 }
 
 export interface Medication {
-  index: number;
+  id: number;
   name: string;
   dosage: string;
   time: string;
@@ -65,6 +65,7 @@ export interface Medication {
 }
 
 export interface ShoppingItem {
+  id: number;
   item: string;
   category: string;
   bought: boolean;
